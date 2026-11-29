@@ -107,32 +107,21 @@ func runHealthcheckBinary(t *testing.T, dir string) (int, string) {
 	}
 }
 
-// routeListenerAt serves code on /readyz and 404 elsewhere at addr.
-func routeListenerAt(t *testing.T, addr string, code int) {
+// readyzListener serves code on /readyz and 404 elsewhere on a port of host the kernel picks, and
+// returns that port. The listener stays open from the pick to the end of the test: a port released
+// and bound again can be taken in between, and one free on loopback can be in use on the wildcard.
+func readyzListener(t *testing.T, host string, code int) int {
 	t.Helper()
-	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", addr)
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", net.JoinHostPort(host, "0"))
 	if err != nil {
-		t.Fatalf("listening on %s: %v", addr, err)
+		t.Fatalf("listening on %s: %v", host, err)
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(code) })
 	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: mux, ReadHeaderTimeout: time.Second}}
 	srv.Start()
 	t.Cleanup(srv.Close)
-}
-
-// freePort returns a port that is free on host at the moment of the call.
-func freePort(t *testing.T, host string) int {
-	t.Helper()
-	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", net.JoinHostPort(host, "0"))
-	if err != nil {
-		t.Fatalf("finding a free port on %s: %v", host, err)
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	if err := ln.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return port
+	return ln.Addr().(*net.TCPAddr).Port
 }
 
 func nonLoopbackIPv4(t *testing.T) string {
@@ -170,48 +159,47 @@ func TestDefaultConfigurationAddresses(t *testing.T) {
 }
 
 // TestServerAndHealthcheckAgree configures each address form, checks the exact listen and dial
-// strings, binds a listener where the server would listen, and runs the real binary against it.
+// strings against a listener bound where the server would listen, and runs the real binary against it.
 func TestServerAndHealthcheckAgree(t *testing.T) {
 	ip := nonLoopbackIPv4(t)
 	cases := []struct {
 		name       string
-		bindHost   string // where a free port is found
 		setup      func(t *testing.T, dir string, port int)
 		wantListen string // with %d for the port
 		wantURL    string
 	}{
-		{"SERVER_PORT", "127.0.0.1", func(t *testing.T, _ string, p int) {
+		{"SERVER_PORT", func(t *testing.T, _ string, p int) {
 			t.Setenv("SERVER_PORT", strconv.Itoa(p))
 		}, "0.0.0.0:%d", "http://127.0.0.1:%d/readyz"},
-		{"CONFIG_PATH file port", "127.0.0.1", func(t *testing.T, dir string, p int) {
+		{"CONFIG_PATH file port", func(t *testing.T, dir string, p int) {
 			path := filepath.Join(dir, "custom.yaml")
 			writeFile(t, path, "server:\n  port: "+strconv.Itoa(p)+"\n", 0o600)
 			t.Setenv("CONFIG_PATH", path)
 		}, "0.0.0.0:%d", "http://127.0.0.1:%d/readyz"},
-		{"non-loopback host", ip, func(t *testing.T, _ string, p int) {
+		{"non-loopback host", func(t *testing.T, _ string, p int) {
 			t.Setenv("SERVER_HOST", ip)
 			t.Setenv("SERVER_PORT", strconv.Itoa(p))
 		}, ip + ":%d", "http://" + ip + ":%d/readyz"},
-		{"IPv4 wildcard", "127.0.0.1", func(t *testing.T, _ string, p int) {
+		{"IPv4 wildcard", func(t *testing.T, _ string, p int) {
 			t.Setenv("SERVER_HOST", "0.0.0.0")
 			t.Setenv("SERVER_PORT", strconv.Itoa(p))
 		}, "0.0.0.0:%d", "http://127.0.0.1:%d/readyz"},
-		{"bare IPv6 wildcard", "::1", func(t *testing.T, _ string, p int) {
+		{"bare IPv6 wildcard", func(t *testing.T, _ string, p int) {
 			t.Setenv("SERVER_HOST", "::")
 			t.Setenv("SERVER_PORT", strconv.Itoa(p))
 		}, "[::]:%d", "http://[::1]:%d/readyz"},
-		{"bracketed IPv6 wildcard", "::1", func(t *testing.T, _ string, p int) {
+		{"bracketed IPv6 wildcard", func(t *testing.T, _ string, p int) {
 			t.Setenv("SERVER_HOST", "[::]")
 			t.Setenv("SERVER_PORT", strconv.Itoa(p))
 		}, "[::]:%d", "http://[::1]:%d/readyz"},
-		{"bracketed IPv6 loopback", "::1", func(t *testing.T, _ string, p int) {
+		{"bracketed IPv6 loopback", func(t *testing.T, _ string, p int) {
 			t.Setenv("SERVER_HOST", "[::1]")
 			t.Setenv("SERVER_PORT", strconv.Itoa(p))
 		}, "[::1]:%d", "http://[::1]:%d/readyz"},
-		{"empty host in the file", "127.0.0.1", func(t *testing.T, dir string, p int) {
+		{"empty host in the file", func(t *testing.T, dir string, p int) {
 			writeFile(t, filepath.Join(dir, "config", "config.yaml"), "server:\n  host: \"\"\n  port: "+strconv.Itoa(p)+"\n", 0o600)
 		}, "0.0.0.0:%d", "http://127.0.0.1:%d/readyz"},
-		{"unparsable SERVER_PORT keeps the file port", "127.0.0.1", func(t *testing.T, dir string, p int) {
+		{"unparsable SERVER_PORT keeps the file port", func(t *testing.T, dir string, p int) {
 			writeFile(t, filepath.Join(dir, "config", "config.yaml"), "server:\n  port: "+strconv.Itoa(p)+"\n", 0o600)
 			t.Setenv("SERVER_PORT", "eighty")
 		}, "0.0.0.0:%d", "http://127.0.0.1:%d/readyz"},
@@ -221,7 +209,11 @@ func TestServerAndHealthcheckAgree(t *testing.T) {
 			clearAddressEnv(t)
 			dir := t.TempDir()
 			inDir(t, dir)
-			port := freePort(t, tc.bindHost)
+			host, _, err := net.SplitHostPort(strings.Replace(tc.wantListen, "%d", "0", 1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			port := readyzListener(t, host, http.StatusOK)
 			tc.setup(t, dir, port)
 
 			cfg, err := loadConfig()
@@ -240,7 +232,6 @@ func TestServerAndHealthcheckAgree(t *testing.T) {
 				t.Errorf("healthcheck URL = %q, want %q", url, want)
 			}
 
-			routeListenerAt(t, listen, http.StatusOK)
 			if code, stderr := runHealthcheckBinary(t, dir); code != 0 {
 				t.Errorf("healthcheck against a ready listener: exit %d (%s), want 0", code, stderr)
 			}
@@ -252,9 +243,8 @@ func TestHealthcheckFailsOnUnreadyListener(t *testing.T) {
 	clearAddressEnv(t)
 	dir := t.TempDir()
 	inDir(t, dir)
-	port := freePort(t, "127.0.0.1")
+	port := readyzListener(t, "0.0.0.0", http.StatusServiceUnavailable)
 	t.Setenv("SERVER_PORT", strconv.Itoa(port))
-	routeListenerAt(t, "0.0.0.0:"+strconv.Itoa(port), http.StatusServiceUnavailable)
 	code, stderr := runHealthcheckBinary(t, dir)
 	if code != 1 {
 		t.Errorf("exit %d, want 1", code)
@@ -375,9 +365,8 @@ func TestImplicitDefaultFallbacks(t *testing.T) {
 			if cfg.Server.Host != "0.0.0.0" || cfg.Server.Port != 8022 {
 				t.Errorf("loaded %s:%d, want the defaults 0.0.0.0:8022", cfg.Server.Host, cfg.Server.Port)
 			}
-			port := freePort(t, "127.0.0.1")
+			port := readyzListener(t, "0.0.0.0", http.StatusOK)
 			t.Setenv("SERVER_PORT", strconv.Itoa(port))
-			routeListenerAt(t, "0.0.0.0:"+strconv.Itoa(port), http.StatusOK)
 			if code, stderr := runHealthcheckBinary(t, dir); code != 0 {
 				t.Errorf("exit %d (%s), want 0", code, stderr)
 			}
@@ -389,10 +378,9 @@ func TestHealthcheckIgnoresTheCredentialsFile(t *testing.T) {
 	clearAddressEnv(t)
 	dir := t.TempDir()
 	inDir(t, dir)
-	port := freePort(t, "127.0.0.1")
+	port := readyzListener(t, "0.0.0.0", http.StatusOK)
 	t.Setenv("SERVER_PORT", strconv.Itoa(port))
 	t.Setenv("STACKWEAVER_ENV_FILE", filepath.Join(dir, "missing.env"))
-	routeListenerAt(t, "0.0.0.0:"+strconv.Itoa(port), http.StatusOK)
 	if code, stderr := runHealthcheckBinary(t, dir); code != 0 {
 		t.Errorf("a missing credentials file changed the result: exit %d (%s), want 0", code, stderr)
 	}
