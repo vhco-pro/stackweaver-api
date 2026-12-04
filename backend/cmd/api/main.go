@@ -578,6 +578,9 @@ func main() {
 
 	// Initialize auth service
 	authService := auth.NewService(userRepo)
+	// Launcher credential checks may hold a quarter of the pool at once, so requests with unknown
+	// credentials on the runner routes cannot take the connections other requests need.
+	authService.LimitRunnerLookups(auth.RunnerLookupCap(config.Database.MaxOpenConns))
 
 	// Initialize Zitadel verifier
 	// Prefer environment variables over config file values
