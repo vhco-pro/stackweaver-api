@@ -43,6 +43,7 @@ import (
 	"github.com/michielvha/stackweaver/core/settings"
 	"github.com/michielvha/stackweaver/core/tofu"
 	"gopkg.in/yaml.v3"
+	"gorm.io/gorm"
 )
 
 type Config struct {
@@ -202,15 +203,6 @@ func main() {
 		hasVarsetGlobal = true // fail safe: never backfill on uncertainty
 	}
 
-	// ansible_jobs.playbook_name records the playbook a job ran, so the job still names it once
-	// the playbook is deleted. Detect whether the column predates this startup so jobs created
-	// before it existed take their playbook's current name exactly once below.
-	var hasJobPlaybookName bool
-	if err := db.Raw("SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'ansible_jobs' AND column_name = 'playbook_name')").Scan(&hasJobPlaybookName).Error; err != nil {
-		logger.Warnf("Failed to inspect ansible_jobs.playbook_name column: %v", err)
-		hasJobPlaybookName = true // fail safe: never backfill on uncertainty
-	}
-
 	// Run GORM AutoMigrate to create/update tables. The model list is the shared
 	// models.AllModels() source of truth (also used by integration tests) so schema drift
 	// between the app and the tests is impossible.
@@ -302,15 +294,8 @@ func main() {
 		}
 	}
 
-	// One-time backfill: a job created before playbook_name existed takes the name of the playbook
-	// it still links to. A job whose playbook was already deleted has no name to recover.
-	if !hasJobPlaybookName {
-		if err := db.Exec(`UPDATE ansible_jobs SET playbook_name = p.name FROM ansible_playbooks p
-			WHERE ansible_jobs.playbook_id = p.id AND COALESCE(ansible_jobs.playbook_name, '') = ''`).Error; err != nil {
-			logger.Warnf("Failed to backfill ansible_jobs.playbook_name: %v", err)
-		} else {
-			logger.Info("Backfilled ansible_jobs.playbook_name for pre-existing jobs")
-		}
+	if err := backfillJobPlaybookNames(db); err != nil {
+		logger.Fatalf("Failed to run the startup backfills: %v", err)
 	}
 
 	// Runs stored with a status Stackweaver no longer writes (failed, the legacy completed and
@@ -1127,4 +1112,22 @@ func applyEnvOverrides(config *Config) {
 // the API at startup, with an error naming the variable.
 func platformAdminConfigFromEnv() (platformadmin.Config, error) {
 	return platformadmin.ConfigFromEnv()
+}
+
+// backfillJobPlaybookNames gives a job that has no playbook_name the name of the playbook it still
+// links to, so the job keeps naming it once the playbook is deleted. It runs on every start, not
+// only the one that adds the column: a start stopped between adding the column and this backfill
+// is completed by the next one. It never changes a name a job already has, and a job whose playbook
+// is already gone has no name to recover. A failure is returned so startup stops and the next start
+// retries, rather than serving while a later playbook delete could take a missing name for good.
+func backfillJobPlaybookNames(db *gorm.DB) error {
+	res := db.Exec(`UPDATE ansible_jobs SET playbook_name = p.name FROM ansible_playbooks p
+		WHERE ansible_jobs.playbook_id = p.id AND COALESCE(ansible_jobs.playbook_name, '') = ''`)
+	if res.Error != nil {
+		return fmt.Errorf("backfilling ansible_jobs.playbook_name: %w", res.Error)
+	}
+	if res.RowsAffected > 0 {
+		logger.Infof("Backfilled ansible_jobs.playbook_name for %d jobs", res.RowsAffected)
+	}
+	return nil
 }
