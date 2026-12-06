@@ -210,6 +210,12 @@ func main() {
 		logger.Fatalf("Failed to run database migrations: %v", err)
 	}
 
+	// Settle the inventory syncs an API without sync sequences left unfinished, before the API serves
+	// or the monitor starts; a failure stops startup and the next start resumes it (#1166, Upgrade).
+	if err := ansible.CancelLegacySyncs(context.Background(), db); err != nil {
+		logger.Fatalf("Failed to settle the inventory syncs interrupted by the upgrade: %v", err)
+	}
+
 	if err := ansible.InitializePlaybookSnapshotAssignments(context.Background(), db); err != nil {
 		logger.Fatalf("Failed to initialize playbook snapshot assignments: %v", err)
 	}
