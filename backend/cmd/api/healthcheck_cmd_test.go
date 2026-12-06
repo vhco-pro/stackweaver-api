@@ -59,6 +59,15 @@ var (
 	errBuild  error
 )
 
+// TestMain removes the directory apiBinary built into, so a run leaves nothing in the temp dir.
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if binPath != "" {
+		_ = os.RemoveAll(filepath.Dir(binPath))
+	}
+	os.Exit(code)
+}
+
 // apiBinary builds the API binary once per test run.
 func apiBinary(t *testing.T) string {
 	t.Helper()
