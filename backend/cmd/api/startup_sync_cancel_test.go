@@ -15,6 +15,17 @@ import (
 )
 
 func TestMain_CancelsLegacySyncsBeforeServing(t *testing.T) {
+	checkStartupStep(t, "ansible.CancelLegacySyncs")
+}
+
+func TestMain_RewritesStoredSyncWarningsBeforeServing(t *testing.T) {
+	checkStartupStep(t, "ansible.RewriteStoredSyncWarnings")
+}
+
+// checkStartupStep checks that main calls step after the migrations, before it builds the runner
+// monitor or serves, and stops startup when the step fails.
+func checkStartupStep(t *testing.T, stepName string) {
+	t.Helper()
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "main.go", nil, 0)
 	if err != nil {
@@ -47,18 +58,18 @@ func TestMain_CancelsLegacySyncsBeforeServing(t *testing.T) {
 		}
 		return true
 	})
-	step, ok := first["ansible.CancelLegacySyncs"]
+	step, ok := first[stepName]
 	if !ok {
-		t.Fatal("main does not call ansible.CancelLegacySyncs")
+		t.Fatalf("main does not call %s", stepName)
 	}
 	for _, before := range []string{"models.AutoMigrate"} {
 		if pos, ok := first[before]; !ok || pos > step {
-			t.Errorf("ansible.CancelLegacySyncs runs before %s", before)
+			t.Errorf("%s runs before %s", stepName, before)
 		}
 	}
 	for _, after := range []string{"runner.NewMonitorService", "routes.SetupRoutes"} {
 		if pos, ok := first[after]; !ok || pos < step {
-			t.Errorf("%s runs before ansible.CancelLegacySyncs, or is missing", after)
+			t.Errorf("%s runs before %s, or is missing", after, stepName)
 		}
 	}
 
@@ -80,6 +91,6 @@ func TestMain_CancelsLegacySyncsBeforeServing(t *testing.T) {
 		return false
 	})
 	if !fatal {
-		t.Error("a failure of ansible.CancelLegacySyncs does not stop startup")
+		t.Errorf("a failure of %s does not stop startup", stepName)
 	}
 }

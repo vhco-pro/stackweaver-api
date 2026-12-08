@@ -216,6 +216,12 @@ func main() {
 		logger.Fatalf("Failed to settle the inventory syncs interrupted by the upgrade: %v", err)
 	}
 
+	// Inventory sync warnings stored on jobs keep only their fixed reasons; the rewrite of earlier
+	// rows runs before the API serves, and a later start finds nothing to change.
+	if err := ansible.RewriteStoredSyncWarnings(context.Background(), db); err != nil {
+		logger.Fatalf("Failed to rewrite the stored inventory sync warnings: %v", err)
+	}
+
 	if err := ansible.InitializePlaybookSnapshotAssignments(context.Background(), db); err != nil {
 		logger.Fatalf("Failed to initialize playbook snapshot assignments: %v", err)
 	}
