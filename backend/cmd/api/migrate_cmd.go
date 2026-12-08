@@ -1,0 +1,92 @@
+// Copyright (c) 2026 VH & Co BV. Licensed under the Business Source License 1.1. See LICENSE for details.
+
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/michielvha/logger"
+	"github.com/michielvha/stackweaver/backend/internal/services/schema"
+	"github.com/michielvha/stackweaver/core/crypto"
+	"github.com/michielvha/stackweaver/core/envfile"
+	"github.com/michielvha/stackweaver/core/models"
+	"github.com/michielvha/stackweaver/core/repository"
+	"github.com/michielvha/stackweaver/core/services/encryptionkey"
+)
+
+// runMigrate is `stackweaver-api migrate [--skip-unversioned]`: it migrates the database exactly as
+// the server's start does and exits, 0 on success and 1 with the error on stderr. It starts no server,
+// worker or goroutine. With --skip-unversioned a database without a recorded schema version is left
+// untouched and the command exits 0: the chart's pre-upgrade Job sets it, because the first upgrade
+// onto the version gate runs through the API's own start under Recreate.
+func runMigrate(args []string, stderr io.Writer) int {
+	fs := flag.NewFlagSet("migrate", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	skipUnversioned := fs.Bool("skip-unversioned", false, "leave a database without a recorded schema version untouched")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if err := migrateCommand(*skipUnversioned); err != nil {
+		_, _ = fmt.Fprintln(stderr, "migrate:", err)
+		if errors.Is(err, schema.ErrSkippedUnversioned) {
+			return 0
+		}
+		return 1
+	}
+	return 0
+}
+
+func migrateCommand(skipUnversioned bool) error {
+	if err := envfile.LoadGeneratedFromEnvironment(); err != nil {
+		return err
+	}
+	logger.Init(os.Getenv("LOG_LEVEL"))
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	config, _, err := loadConfigFile()
+	if err != nil {
+		return fmt.Errorf("loading configuration: %w", err)
+	}
+	db, err := repository.NewDatabase(config.Database)
+	if err != nil {
+		return fmt.Errorf("connecting to the database: %w", err)
+	}
+	if sqlDB, err := db.DB(); err == nil {
+		defer func() { _ = sqlDB.Close() }()
+	}
+	if err := checkPostgresVersion(func() (string, error) {
+		var v string
+		err := db.WithContext(ctx).Raw("SHOW server_version_num").Scan(&v).Error
+		return v, err
+	}); err != nil {
+		return err
+	}
+	planSealer, err := crypto.NewCryptoService(encryptionkey.Resolve(os.Getenv("ENCRYPTION_KEY")))
+	if err != nil {
+		return fmt.Errorf("setting up encryption at rest of plan output: %w", err)
+	}
+	models.SetPlanOutputSealer(planSealer)
+	return schema.Migrate(ctx, db, schema.Options{SkipUnversioned: skipUnversioned, StateCrypto: stateCryptoFromEnv()})
+}
+
+// stateCryptoFromEnv encrypts sensitive outputs while legacy state history is materialized, under
+// ENCRYPTION_KEY; without a usable key they stay in plaintext, as before.
+func stateCryptoFromEnv() *crypto.CryptoService {
+	key := encryptionkey.Resolve(os.Getenv("ENCRYPTION_KEY"))
+	if len(key) == 0 {
+		return nil
+	}
+	svc, err := crypto.NewCryptoService(key)
+	if err != nil {
+		return nil
+	}
+	return svc
+}
