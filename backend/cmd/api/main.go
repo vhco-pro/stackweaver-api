@@ -89,6 +89,11 @@ func main() {
 		logger.Info("No config file found, using environment variables only")
 	}
 
+	// Refuse a pool too small for the scheduler's tick lock before opening it (#1212).
+	if err := checkDatabasePool(config.Database); err != nil {
+		logger.Fatalf("Checking the database pool: %v", err)
+	}
+
 	// Initialize database
 	db, err := repository.NewDatabase(config.Database)
 	if err != nil {
@@ -1011,6 +1016,23 @@ func healthcheckURL(config Config) (string, error) {
 		return "", err
 	}
 	return health.ProbeURL(addr), nil
+}
+
+// minDatabaseOpenConns is the smallest pool the API runs on. The scheduler's tick holds one pooled
+// connection in its lock transaction for the whole tick while each step of its work takes one more,
+// one at a time, and no other code holds a connection while it waits for another (#1212). A pool of
+// two therefore always lets every wait end; a pool of one deadlocks at the first tick. A new
+// background loop that holds a connection the same way raises this by one.
+const minDatabaseOpenConns = 2
+
+// checkDatabasePool refuses an effective pool size from 1 up to minDatabaseOpenConns-1. It reads the
+// merged value, after the YAML file and the environment overrides. Zero or less keeps database/sql's
+// meaning of no limit. Only server startup applies it, not the healthcheck command.
+func checkDatabasePool(cfg repository.Config) error {
+	if cfg.MaxOpenConns > 0 && cfg.MaxOpenConns < minDatabaseOpenConns {
+		return fmt.Errorf("DATABASE_MAX_OPEN_CONNS (database.max_open_conns) is %d; the API needs at least %d database connections", cfg.MaxOpenConns, minDatabaseOpenConns)
+	}
+	return nil
 }
 
 // runHealthcheck is the healthcheck subcommand: it loads the configuration as the server does,
