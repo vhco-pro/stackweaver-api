@@ -1,9 +1,8 @@
 // Copyright (c) 2026 VH & Co BV. Licensed under the Business Source License 1.1. See LICENSE for details.
 
-// The sync sequence upgrade step (#1166, Upgrade; AC-17) runs right after the migrations, before the
-// runner monitor is built or the routes serve, and a failure stops startup. The step revokes each
-// canceled sync's job tokens in the transaction that cancels it, through the same repository call the
-// job token service uses, so it needs no service built later in startup.
+// The migration (#1119, AC-21) runs before the runner monitor is built or the routes serve, and a
+// failure stops startup. The upgrade steps it carries, such as the sync sequence step (#1166, AC-17)
+// and the stored sync warning rewrite, are ordered inside schema.Migrate, whose own guard checks them.
 
 package main
 
@@ -14,16 +13,12 @@ import (
 	"testing"
 )
 
-func TestMain_CancelsLegacySyncsBeforeServing(t *testing.T) {
-	checkStartupStep(t, "ansible.CancelLegacySyncs")
+func TestMain_MigratesBeforeServing(t *testing.T) {
+	checkStartupStep(t, "schema.Migrate")
 }
 
-func TestMain_RewritesStoredSyncWarningsBeforeServing(t *testing.T) {
-	checkStartupStep(t, "ansible.RewriteStoredSyncWarnings")
-}
-
-// checkStartupStep checks that main calls step after the migrations, before it builds the runner
-// monitor or serves, and stops startup when the step fails.
+// checkStartupStep checks that main calls step before it builds the runner monitor or serves, and
+// stops startup when the step fails.
 func checkStartupStep(t *testing.T, stepName string) {
 	t.Helper()
 	fset := token.NewFileSet()
@@ -61,11 +56,6 @@ func checkStartupStep(t *testing.T, stepName string) {
 	step, ok := first[stepName]
 	if !ok {
 		t.Fatalf("main does not call %s", stepName)
-	}
-	for _, before := range []string{"models.AutoMigrate"} {
-		if pos, ok := first[before]; !ok || pos > step {
-			t.Errorf("%s runs before %s", stepName, before)
-		}
 	}
 	for _, after := range []string{"runner.NewMonitorService", "routes.SetupRoutes"} {
 		if pos, ok := first[after]; !ok || pos < step {
