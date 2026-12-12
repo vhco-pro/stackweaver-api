@@ -18,7 +18,6 @@ import (
 
 	"github.com/michielvha/logger"
 	"github.com/michielvha/stackweaver/backend/internal/api/health"
-	"github.com/michielvha/stackweaver/backend/internal/api/routes"
 	"github.com/michielvha/stackweaver/backend/internal/api/v2/handlers"
 	v2routes "github.com/michielvha/stackweaver/backend/internal/api/v2/routes"
 	"github.com/michielvha/stackweaver/backend/internal/services/activity"
@@ -97,6 +96,13 @@ func main() {
 	// Refuse a pool too small for the scheduler's tick lock before opening it (#1212).
 	if err := checkDatabasePool(config.Database); err != nil {
 		logger.Fatalf("Checking the database pool: %v", err)
+	}
+
+	// Redis settings are checked before anything is contacted: a malformed or refused setting, or an
+	// unusable certificate file, stops the API here, naming the variable.
+	redisStartup, err := loadRedisStartup()
+	if err != nil {
+		logger.Fatalf("Reading the Redis configuration: %v", err)
 	}
 
 	// Initialize database
@@ -493,7 +499,16 @@ func main() {
 	}
 
 	// Setup routes
-	router, ansibleServices := routes.SetupRoutes(db, authService, totpService, profileService, sessionsService, apiKeyService, githubAppManager, authProxy, v2routes.WithPlatformAdmin(platformAdmin))
+	router, ansibleServices, exchangeRedis := buildRouter(ctx, db, redisStartup, routeServices{
+		auth:             authService,
+		totp:             totpService,
+		profile:          profileService,
+		sessions:         sessionsService,
+		apiKey:           apiKeyService,
+		githubAppManager: githubAppManager,
+		authProxy:        authProxy,
+		options:          []v2routes.Option{v2routes.WithPlatformAdmin(platformAdmin)},
+	})
 
 	// One scheduler, the routes' own: run now and the tick share its services. Every replica runs
 	// it; the tick lock lets one at a time do a tick's work.
@@ -568,6 +583,14 @@ func main() {
 		logger.Fatalf("Server forced to shutdown: %v", err)
 	}
 	cancel()
+
+	// The terraform login exchange's client outlives every request; close it once the server has
+	// drained.
+	if exchangeRedis != nil {
+		if err := exchangeRedis.Close(); err != nil {
+			logger.Warnf("Closing the terraform login Redis client: %v", err)
+		}
+	}
 
 	logger.Info("Server exited")
 }
@@ -717,6 +740,15 @@ func applyEnvOverrides(config *Config) {
 	}
 	if v := os.Getenv("DATABASE_SSLMODE"); v != "" {
 		config.Database.SSLMode = v
+	}
+	if v := os.Getenv("DATABASE_SSLROOTCERT"); v != "" {
+		config.Database.SSLRootCert = v
+	}
+	if v := os.Getenv("DATABASE_SSLCERT"); v != "" {
+		config.Database.SSLCert = v
+	}
+	if v := os.Getenv("DATABASE_SSLKEY"); v != "" {
+		config.Database.SSLKey = v
 	}
 	if v := os.Getenv("DATABASE_MAX_OPEN_CONNS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {

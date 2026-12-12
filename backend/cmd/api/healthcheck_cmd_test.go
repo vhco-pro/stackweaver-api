@@ -6,8 +6,6 @@ import (
 	"context"
 	"errors"
 	"go/ast"
-	"go/parser"
-	"go/token"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -395,17 +393,18 @@ func TestHealthcheckIgnoresTheCredentialsFile(t *testing.T) {
 	}
 }
 
-// TestMainPassesItsDatabaseToTheRoutes checks the wiring /readyz depends on: main hands the GORM
-// handle repository.NewDatabase returned to routes.SetupRoutes, whose db.DB() is the pool readiness
-// pings (TestMainPoolIsTheHandlesPool in the routes package).
-func TestMainPassesItsDatabaseToTheRoutes(t *testing.T) {
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "main.go", nil, 0)
-	if err != nil {
-		t.Fatal(err)
+// databaseHandoffProblems checks the wiring /readyz depends on: main hands the GORM handle
+// repository.NewDatabase returned to buildRouter, and buildRouter passes its own database parameter
+// as routes.SetupRoutes' first argument, whose db.DB() is the pool readiness pings
+// (TestMainPoolIsTheHandlesPool in the routes package).
+func databaseHandoffProblems(files map[string]*ast.File) []string {
+	var problems []string
+	mainFn := funcDecl(files, "main")
+	if mainFn == nil {
+		return []string{"main.go has no main function"}
 	}
-	var dbFromNewDatabase, passedToRoutes bool
-	ast.Inspect(f, func(n ast.Node) bool {
+	var dbFromNewDatabase, passedToBuildRouter bool
+	ast.Inspect(mainFn, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.AssignStmt:
 			if call, ok := n.Rhs[0].(*ast.CallExpr); ok && isSelector(call.Fun, "repository", "NewDatabase") {
@@ -414,16 +413,61 @@ func TestMainPassesItsDatabaseToTheRoutes(t *testing.T) {
 				}
 			}
 		case *ast.CallExpr:
-			if isSelector(n.Fun, "routes", "SetupRoutes") && len(n.Args) > 0 {
-				if id, ok := n.Args[0].(*ast.Ident); ok && id.Name == "db" {
-					passedToRoutes = true
+			if id, ok := n.Fun.(*ast.Ident); ok && id.Name == "buildRouter" && len(n.Args) > 1 {
+				if arg, ok := n.Args[1].(*ast.Ident); ok && arg.Name == "db" {
+					passedToBuildRouter = true
 				}
 			}
 		}
 		return true
 	})
-	if !dbFromNewDatabase || !passedToRoutes {
-		t.Errorf("main must pass the db from repository.NewDatabase to routes.SetupRoutes (from NewDatabase: %v, to SetupRoutes: %v)", dbFromNewDatabase, passedToRoutes)
+	if !dbFromNewDatabase || !passedToBuildRouter {
+		problems = append(problems, "main must pass the db from repository.NewDatabase to buildRouter")
+	}
+	build := funcDecl(files, "buildRouter")
+	param := ""
+	if build != nil {
+		for _, field := range build.Type.Params.List {
+			if star, ok := field.Type.(*ast.StarExpr); ok && isSelector(star.X, "gorm", "DB") && len(field.Names) > 0 {
+				param = field.Names[0].Name
+			}
+		}
+	}
+	if param == "" {
+		return append(problems, "buildRouter takes no database parameter")
+	}
+	passed := false
+	ast.Inspect(build, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok && isSelector(call.Fun, "routes", "SetupRoutes") && len(call.Args) > 0 {
+			if id, ok := call.Args[0].(*ast.Ident); ok && id.Name == param {
+				passed = true
+			}
+		}
+		return true
+	})
+	if !passed {
+		problems = append(problems, "buildRouter must pass its database parameter as routes.SetupRoutes' first argument")
+	}
+	return problems
+}
+
+func TestMainPassesItsDatabaseToTheRoutes(t *testing.T) {
+	for _, p := range databaseHandoffProblems(parseSources(t, packageSources(t))) {
+		t.Error(p)
+	}
+}
+
+// TestDatabaseHandoffGuardCatchesVariants: the guard fails a main that hands buildRouter another
+// database and a buildRouter that hands the routes another value.
+func TestDatabaseHandoffGuardCatchesVariants(t *testing.T) {
+	srcs := packageSources(t)
+	otherDB := mutated(t, srcs, "main.go", "buildRouter(ctx, db, redisStartup", "buildRouter(ctx, nil, redisStartup")
+	if len(databaseHandoffProblems(parseSources(t, otherDB))) == 0 {
+		t.Error("the guard passed a main that gives buildRouter a database other than NewDatabase's")
+	}
+	otherArg := mutated(t, srcs, "redis_startup.go", "routes.SetupRoutes(database, client", "routes.SetupRoutes(nil, client")
+	if len(databaseHandoffProblems(parseSources(t, otherArg))) == 0 {
+		t.Error("the guard passed a buildRouter that gives routes.SetupRoutes another database")
 	}
 }
 

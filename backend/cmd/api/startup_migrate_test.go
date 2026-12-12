@@ -3,6 +3,9 @@
 // The migration (#1119, AC-21) runs before the runner monitor is built or the routes serve, and a
 // failure stops startup. The upgrade steps it carries, such as the sync sequence step (#1166, AC-17)
 // and the stored sync warning rewrite, are ordered inside schema.Migrate, whose own guard checks them.
+//
+// main builds its routes through buildRouter (platform TLS, D2), which waits for Redis and is the
+// only caller of routes.SetupRoutes in this package.
 
 package main
 
@@ -10,56 +13,117 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
+	"strings"
 	"testing"
 )
 
-func TestMain_MigratesBeforeServing(t *testing.T) {
-	checkStartupStep(t, "schema.Migrate")
-}
-
-// checkStartupStep checks that main calls step before it builds the runner monitor or serves, and
-// stops startup when the step fails.
-func checkStartupStep(t *testing.T, stepName string) {
+// packageSources reads this package's non-test Go files.
+func packageSources(t *testing.T) map[string]string {
 	t.Helper()
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "main.go", nil, 0)
+	entries, err := os.ReadDir(".")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var mainFn *ast.FuncDecl
-	for _, d := range f.Decls {
-		if fn, ok := d.(*ast.FuncDecl); ok && fn.Name.Name == "main" {
-			mainFn = fn
+	srcs := map[string]string{}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		b, err := os.ReadFile(name) //nolint:gosec // G304: a file of this package's directory listing
+		if err != nil {
+			t.Fatal(err)
+		}
+		srcs[name] = string(b)
+	}
+	return srcs
+}
+
+// mutated is srcs with old replaced by repl in file, which must contain it.
+func mutated(t *testing.T, srcs map[string]string, file, old, repl string) map[string]string {
+	t.Helper()
+	if !strings.Contains(srcs[file], old) {
+		t.Fatalf("%s no longer contains %q; update the variant", file, old)
+	}
+	out := map[string]string{}
+	for k, v := range srcs {
+		out[k] = v
+	}
+	out[file] = strings.Replace(srcs[file], old, repl, 1)
+	return out
+}
+
+func parseSources(t *testing.T, srcs map[string]string) map[string]*ast.File {
+	t.Helper()
+	fset := token.NewFileSet()
+	files := map[string]*ast.File{}
+	for name, src := range srcs {
+		f, err := parser.ParseFile(fset, name, src, 0)
+		if err != nil {
+			t.Fatalf("parsing %s: %v", name, err)
+		}
+		files[name] = f
+	}
+	return files
+}
+
+func funcDecl(files map[string]*ast.File, name string) *ast.FuncDecl {
+	for _, f := range files {
+		for _, d := range f.Decls {
+			if fn, ok := d.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == name {
+				return fn
+			}
 		}
 	}
-	if mainFn == nil {
-		t.Fatal("main.go has no main function")
-	}
+	return nil
+}
+
+// migrateStep is the startup call every later step waits for.
+const migrateStep = "schema.Migrate"
+
+// firstCalls maps each pkg.Func and bare Func that fn calls to the position of its first call.
+func firstCalls(fn *ast.FuncDecl) map[string]token.Pos {
 	first := map[string]token.Pos{}
-	ast.Inspect(mainFn, func(n ast.Node) bool {
+	ast.Inspect(fn, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
 		if !ok {
 			return true
 		}
-		sel, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok {
-			return true
-		}
-		if pkg, ok := sel.X.(*ast.Ident); ok {
-			name := pkg.Name + "." + sel.Sel.Name
-			if _, seen := first[name]; !seen {
-				first[name] = call.Pos()
+		name := ""
+		switch f := call.Fun.(type) {
+		case *ast.SelectorExpr:
+			if pkg, ok := f.X.(*ast.Ident); ok {
+				name = pkg.Name + "." + f.Sel.Name
 			}
+		case *ast.Ident:
+			name = f.Name
+		}
+		if _, seen := first[name]; name != "" && !seen {
+			first[name] = call.Pos()
 		}
 		return true
 	})
-	step, ok := first[stepName]
-	if !ok {
-		t.Fatalf("main does not call %s", stepName)
+	return first
+}
+
+// startupOrderProblems checks that main migrates before it builds the runner monitor or calls
+// buildRouter, that a migration failure stops startup, and that buildRouter is the only function
+// in the package that calls routes.SetupRoutes.
+func startupOrderProblems(files map[string]*ast.File) []string {
+	var problems []string
+	mainFn := funcDecl(files, "main")
+	if mainFn == nil {
+		return []string{"main.go has no main function"}
 	}
-	for _, after := range []string{"runner.NewMonitorService", "routes.SetupRoutes"} {
+	first := firstCalls(mainFn)
+	step, ok := first[migrateStep]
+	if !ok {
+		return []string{"main does not call " + migrateStep}
+	}
+	for _, after := range []string{"runner.NewMonitorService", "buildRouter"} {
 		if pos, ok := first[after]; !ok || pos < step {
-			t.Errorf("%s runs before %s, or is missing", after, stepName)
+			problems = append(problems, after+" runs before "+migrateStep+", or is missing")
 		}
 	}
 
@@ -81,6 +145,95 @@ func checkStartupStep(t *testing.T, stepName string) {
 		return false
 	})
 	if !fatal {
-		t.Errorf("a failure of %s does not stop startup", stepName)
+		problems = append(problems, "a failure of "+migrateStep+" does not stop startup")
+	}
+
+	for _, f := range files {
+		for _, d := range f.Decls {
+			fn, ok := d.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			if _, calls := firstCalls(fn)["routes.SetupRoutes"]; calls && fn.Name.Name != "buildRouter" {
+				problems = append(problems, fn.Name.Name+" calls routes.SetupRoutes; only buildRouter may")
+			}
+		}
+	}
+	if fn := funcDecl(files, "buildRouter"); fn == nil {
+		problems = append(problems, "the package has no buildRouter")
+	} else if _, calls := firstCalls(fn)["routes.SetupRoutes"]; !calls {
+		problems = append(problems, "buildRouter does not call routes.SetupRoutes")
+	}
+	return problems
+}
+
+func TestMain_MigratesBeforeServing(t *testing.T) {
+	for _, p := range startupOrderProblems(parseSources(t, packageSources(t))) {
+		t.Error(p)
+	}
+}
+
+// TestStartupOrderGuardCatchesVariants: the guard fails a main that builds its router before it
+// migrates, and a package where another function calls routes.SetupRoutes.
+func TestStartupOrderGuardCatchesVariants(t *testing.T) {
+	srcs := packageSources(t)
+	early := mutated(t, srcs, "main.go",
+		"	// Migrate the database under the global migration lock",
+		"	_, _, _ = buildRouter(ctx, db, redisStartup, routeServices{})\n	// Migrate the database under the global migration lock")
+	if len(startupOrderProblems(parseSources(t, early))) == 0 {
+		t.Error("the guard passed a main that calls buildRouter before " + migrateStep)
+	}
+	second := mutated(t, srcs, "redis_startup.go",
+		"// waitForRedis is the startup wait",
+		"func otherRouter() { routes.SetupRoutes(nil, nil, queue.Prepared{}, nil, nil, nil, nil, nil, nil, nil) }\n\n// waitForRedis is the startup wait")
+	if len(startupOrderProblems(parseSources(t, second))) == 0 {
+		t.Error("the guard passed a second caller of routes.SetupRoutes")
+	}
+}
+
+// signalContextProblems checks that main hands buildRouter, as its first argument, the context
+// signal.NotifyContext gave it, so a stop signal ends the Redis startup work (R-25 F-05).
+func signalContextProblems(files map[string]*ast.File) []string {
+	mainFn := funcDecl(files, "main")
+	if mainFn == nil {
+		return []string{"main.go has no main function"}
+	}
+	fromSignal, passed := false, false
+	ast.Inspect(mainFn, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.AssignStmt:
+			if call, ok := n.Rhs[0].(*ast.CallExpr); ok && isSelector(call.Fun, "signal", "NotifyContext") {
+				if id, ok := n.Lhs[0].(*ast.Ident); ok && id.Name == "ctx" {
+					fromSignal = true
+				}
+			}
+		case *ast.CallExpr:
+			if id, ok := n.Fun.(*ast.Ident); ok && id.Name == "buildRouter" && len(n.Args) > 0 {
+				if arg, ok := n.Args[0].(*ast.Ident); ok && arg.Name == "ctx" {
+					passed = true
+				}
+			}
+		}
+		return true
+	})
+	if !fromSignal || !passed {
+		return []string{"main must pass the ctx from signal.NotifyContext to buildRouter"}
+	}
+	return nil
+}
+
+func TestMainPassesItsSignalContextToTheRouter(t *testing.T) {
+	for _, p := range signalContextProblems(parseSources(t, packageSources(t))) {
+		t.Error(p)
+	}
+}
+
+// TestSignalContextGuardCatchesVariants: the guard fails a main that hands buildRouter another
+// context.
+func TestSignalContextGuardCatchesVariants(t *testing.T) {
+	srcs := packageSources(t)
+	other := mutated(t, srcs, "main.go", "buildRouter(ctx, db,", "buildRouter(context.Background(), db,")
+	if len(signalContextProblems(parseSources(t, other))) == 0 {
+		t.Error("the guard passed a main that gives buildRouter a context other than its signal context")
 	}
 }
