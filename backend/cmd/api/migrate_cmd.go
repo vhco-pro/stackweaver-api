@@ -55,6 +55,16 @@ func migrateCommand(skipUnversioned bool) error {
 	if err != nil {
 		return fmt.Errorf("loading configuration: %w", err)
 	}
+	// The migration holds one connection for its lock and the audit step takes another, so the pool
+	// rule the server start applies holds here too, checked before anything is opened.
+	if err := checkDatabasePool(config.Database); err != nil {
+		return err
+	}
+	// The audit schema is process-wide and fixed by its first read, so it is set before any query,
+	// as the server's start does.
+	if err := configureAuditSchema(config.Database); err != nil {
+		return err
+	}
 	db, err := repository.NewDatabase(config.Database)
 	if err != nil {
 		return fmt.Errorf("connecting to the database: %w", err)
@@ -74,7 +84,9 @@ func migrateCommand(skipUnversioned bool) error {
 		return fmt.Errorf("setting up encryption at rest of plan output: %w", err)
 	}
 	models.SetPlanOutputSealer(planSealer)
-	return schema.Migrate(ctx, db, schema.Options{SkipUnversioned: skipUnversioned, StateCrypto: stateCryptoFromEnv()})
+	// The command may run while the previous release's API still serves (the chart's migration Job
+	// does), so it leaves the audit table's one-time rename to the API's own start.
+	return schema.Migrate(ctx, db, schema.Options{SkipUnversioned: skipUnversioned, RefuseAuditLegacyRename: true, StateCrypto: stateCryptoFromEnv()})
 }
 
 // stateCryptoFromEnv encrypts sensitive outputs while legacy state history is materialized, under

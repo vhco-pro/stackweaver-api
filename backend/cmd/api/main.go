@@ -20,8 +20,8 @@ import (
 	"github.com/michielvha/stackweaver/backend/internal/api/health"
 	"github.com/michielvha/stackweaver/backend/internal/api/v2/handlers"
 	v2routes "github.com/michielvha/stackweaver/backend/internal/api/v2/routes"
-	"github.com/michielvha/stackweaver/backend/internal/services/activity"
 	"github.com/michielvha/stackweaver/backend/internal/services/apikey"
+	svcaudit "github.com/michielvha/stackweaver/backend/internal/services/audit"
 	"github.com/michielvha/stackweaver/backend/internal/services/auth"
 	"github.com/michielvha/stackweaver/backend/internal/services/platformadmin"
 	"github.com/michielvha/stackweaver/backend/internal/services/profile"
@@ -34,12 +34,14 @@ import (
 	"github.com/michielvha/stackweaver/core/crypto"
 	"github.com/michielvha/stackweaver/core/envfile"
 	"github.com/michielvha/stackweaver/core/models"
+	"github.com/michielvha/stackweaver/core/queue"
 	"github.com/michielvha/stackweaver/core/repository"
 	"github.com/michielvha/stackweaver/core/services/encryptionkey"
 	"github.com/michielvha/stackweaver/core/services/vcs"
 	"github.com/michielvha/stackweaver/core/settings"
 	"github.com/michielvha/stackweaver/core/tofu"
 	"gopkg.in/yaml.v3"
+	"gorm.io/gorm"
 )
 
 type Config struct {
@@ -96,6 +98,10 @@ func main() {
 	// Refuse a pool too small for the scheduler's tick lock before opening it (#1212).
 	if err := checkDatabasePool(config.Database); err != nil {
 		logger.Fatalf("Checking the database pool: %v", err)
+	}
+	// The audit schema is process-wide and fixed by its first read, so it is set before any query.
+	if err := configureAuditSchema(config.Database); err != nil {
+		logger.Fatalf("startup: %v", err)
 	}
 
 	// Redis settings are checked before anything is contacted: a malformed or refused setting, or an
@@ -293,7 +299,7 @@ func main() {
 	if err != nil {
 		logger.Fatalf("Invalid platform administration settings: %v", err)
 	}
-	platformAdmin := platformadmin.NewService(userRepo, authService, activity.NewService(repository.NewAuditLogRepository(db)), platformAdminConfig)
+	platformAdmin := platformadmin.NewService(userRepo, authService, svcaudit.New(db), platformAdminConfig)
 	if err := platformAdmin.Reconcile(context.Background()); err != nil {
 		logger.Errorf("Failed to reconcile the declared platform administrators: %v", err)
 	}
@@ -498,8 +504,9 @@ func main() {
 		logger.Warn("Auth Proxy not initialized - ZITADEL_LOGIN_SERVICE_USER_TOKEN not set")
 	}
 
-	// Setup routes
-	router, ansibleServices, exchangeRedis := buildRouter(ctx, db, redisStartup, routeServices{
+	// Setup routes and the HTTP server: the routes wait for Redis on ctx, and the audit verify routes
+	// get the configured pool size and write timeout (newAPIServer).
+	srv, ansibleServices, exchangeRedis := newAPIServer(ctx, config, db, redisStartup, routeServices{
 		auth:             authService,
 		totp:             totpService,
 		profile:          profileService,
@@ -509,6 +516,7 @@ func main() {
 		authProxy:        authProxy,
 		options:          []v2routes.Option{v2routes.WithPlatformAdmin(platformAdmin)},
 	})
+	addr := srv.Addr
 
 	// One scheduler, the routes' own: run now and the tick share its services. Every replica runs
 	// it; the tick lock lets one at a time do a tick's work.
@@ -519,15 +527,6 @@ func main() {
 		logger.Info("Ansible scheduler started")
 	} else {
 		logger.Info(`Ansible scheduler started without cron firing (ANSIBLE_SCHEDULER_ENABLED="false"; unset it or set any other value to fire schedules on their cron)`)
-	}
-
-	// Create HTTP server
-	addr := serverListenAddr(config)
-	srv := &http.Server{
-		Addr:         addr,
-		Handler:      router,
-		ReadTimeout:  config.Server.ReadTimeout,
-		WriteTimeout: config.Server.WriteTimeout,
 	}
 
 	// The sweeper ends expired browser sessions (and their Zitadel sessions) every minute. It runs
@@ -633,6 +632,23 @@ func loadConfigFile() (Config, bool, error) {
 
 // serverListenAddr is the address the server binds: IPv6 hosts bracketed, an empty host the IPv4
 // wildcard.
+// routeServices are the services the API's routes are built from.
+// newAPIServer assembles the API's router and HTTP server from the loaded configuration through
+// buildRouter, which waits for Redis on ctx: the audit verify routes get the configured pool size and
+// write timeout unchanged, and the server the configured read and write timeouts (audit feature 1a, D4
+// Verification budget). main serves it, and TestAuditVerifyBudget drives the same assembly. The
+// returned Redis client, which may be nil, belongs to the caller.
+func newAPIServer(ctx context.Context, config Config, db *gorm.DB, rs redisStartup, s routeServices) (*http.Server, *v2routes.AnsibleRouteServices, *queue.RedisQueue) {
+	s.options = append(append([]v2routes.Option{}, s.options...), v2routes.WithAuditVerifyLimits(config.Database.MaxOpenConns, config.Server.WriteTimeout))
+	router, ansibleServices, client := buildRouter(ctx, db, rs, s)
+	return &http.Server{
+		Addr:         serverListenAddr(config),
+		Handler:      router,
+		ReadTimeout:  config.Server.ReadTimeout,
+		WriteTimeout: config.Server.WriteTimeout,
+	}, ansibleServices, client
+}
+
 func serverListenAddr(config Config) string {
 	return health.ListenAddr(config.Server.Host, config.Server.Port)
 }
@@ -741,6 +757,9 @@ func applyEnvOverrides(config *Config) {
 	if v := os.Getenv("DATABASE_SSLMODE"); v != "" {
 		config.Database.SSLMode = v
 	}
+	if v := os.Getenv("DATABASE_SCHEMA"); v != "" {
+		config.Database.Schema = v
+	}
 	if v := os.Getenv("DATABASE_SSLROOTCERT"); v != "" {
 		config.Database.SSLRootCert = v
 	}
@@ -779,6 +798,19 @@ func applyEnvOverrides(config *Config) {
 }
 
 // sync smoke test 1779753492
+
+// configureAuditSchema passes database.schema (DATABASE_SCHEMA overrides it), `public` when unset,
+// to models.SetAuditSchema.
+func configureAuditSchema(cfg repository.Config) error {
+	schema := cfg.Schema
+	if schema == "" {
+		schema = "public"
+	}
+	if err := models.SetAuditSchema(schema); err != nil {
+		return fmt.Errorf("configuring the audit schema from database.schema: %w", err)
+	}
+	return nil
+}
 
 // platformAdminConfigFromEnv reads the platform administration settings; an invalid value stops
 // the API at startup, with an error naming the variable.
