@@ -17,6 +17,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/michielvha/stackweaver/core/audit/audittest"
 )
 
 // addressEnv lists every variable the server and the healthcheck read for the listen address, so
@@ -57,9 +59,10 @@ var (
 	errBuild  error
 )
 
-// TestMain removes the directory apiBinary built into, so a run leaves nothing in the temp dir.
+// TestMain removes the directory apiBinary built into, so a run leaves nothing in the temp dir, and
+// through audittest.Run drops the migrated audit template a test cloned.
 func TestMain(m *testing.M) {
-	code := m.Run()
+	code := audittest.Run(m)
 	if binPath != "" {
 		_ = os.RemoveAll(filepath.Dir(binPath))
 	}
@@ -394,7 +397,7 @@ func TestHealthcheckIgnoresTheCredentialsFile(t *testing.T) {
 }
 
 // databaseHandoffProblems checks the wiring /readyz depends on: main hands the GORM handle
-// repository.NewDatabase returned to buildRouter, and buildRouter passes its own database parameter
+// repository.NewDatabase returned to newAPIServer, which hands it to buildRouter, and buildRouter passes its own database parameter
 // as routes.SetupRoutes' first argument, whose db.DB() is the pool readiness pings
 // (TestMainPoolIsTheHandlesPool in the routes package).
 func databaseHandoffProblems(files map[string]*ast.File) []string {
@@ -413,8 +416,8 @@ func databaseHandoffProblems(files map[string]*ast.File) []string {
 				}
 			}
 		case *ast.CallExpr:
-			if id, ok := n.Fun.(*ast.Ident); ok && id.Name == "buildRouter" && len(n.Args) > 1 {
-				if arg, ok := n.Args[1].(*ast.Ident); ok && arg.Name == "db" {
+			if id, ok := n.Fun.(*ast.Ident); ok && id.Name == "newAPIServer" && len(n.Args) > 2 {
+				if arg, ok := n.Args[2].(*ast.Ident); ok && arg.Name == "db" {
 					passedToBuildRouter = true
 				}
 			}
@@ -422,7 +425,34 @@ func databaseHandoffProblems(files map[string]*ast.File) []string {
 		return true
 	})
 	if !dbFromNewDatabase || !passedToBuildRouter {
-		problems = append(problems, "main must pass the db from repository.NewDatabase to buildRouter")
+		problems = append(problems, "main must pass the db from repository.NewDatabase to newAPIServer")
+	}
+	// newAPIServer, the router and server assembly (audit feature 1a), hands its database on to
+	// buildRouter.
+	server := funcDecl(files, "newAPIServer")
+	serverParam := ""
+	if server != nil {
+		for _, field := range server.Type.Params.List {
+			if star, ok := field.Type.(*ast.StarExpr); ok && isSelector(star.X, "gorm", "DB") && len(field.Names) > 0 {
+				serverParam = field.Names[0].Name
+			}
+		}
+	}
+	forwarded := false
+	if serverParam != "" {
+		ast.Inspect(server, func(n ast.Node) bool {
+			if call, ok := n.(*ast.CallExpr); ok && len(call.Args) > 1 {
+				if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "buildRouter" {
+					if arg, ok := call.Args[1].(*ast.Ident); ok && arg.Name == serverParam {
+						forwarded = true
+					}
+				}
+			}
+			return true
+		})
+	}
+	if !forwarded {
+		problems = append(problems, "newAPIServer must pass its database parameter to buildRouter")
 	}
 	build := funcDecl(files, "buildRouter")
 	param := ""
@@ -457,13 +487,17 @@ func TestMainPassesItsDatabaseToTheRoutes(t *testing.T) {
 	}
 }
 
-// TestDatabaseHandoffGuardCatchesVariants: the guard fails a main that hands buildRouter another
-// database and a buildRouter that hands the routes another value.
+// TestDatabaseHandoffGuardCatchesVariants: the guard fails a main that hands newAPIServer another
+// database, a newAPIServer that hands buildRouter another, and a buildRouter that hands the routes another value.
 func TestDatabaseHandoffGuardCatchesVariants(t *testing.T) {
 	srcs := packageSources(t)
-	otherDB := mutated(t, srcs, "main.go", "buildRouter(ctx, db, redisStartup", "buildRouter(ctx, nil, redisStartup")
+	otherDB := mutated(t, srcs, "main.go", "newAPIServer(ctx, config, db, redisStartup", "newAPIServer(ctx, config, nil, redisStartup")
 	if len(databaseHandoffProblems(parseSources(t, otherDB))) == 0 {
-		t.Error("the guard passed a main that gives buildRouter a database other than NewDatabase's")
+		t.Error("the guard passed a main that gives newAPIServer a database other than NewDatabase's")
+	}
+	innerDB := mutated(t, srcs, "main.go", "buildRouter(ctx, db, rs, s)", "buildRouter(ctx, nil, rs, s)")
+	if len(databaseHandoffProblems(parseSources(t, innerDB))) == 0 {
+		t.Error("the guard passed a newAPIServer that gives buildRouter another database")
 	}
 	otherArg := mutated(t, srcs, "redis_startup.go", "routes.SetupRoutes(database, client", "routes.SetupRoutes(nil, client")
 	if len(databaseHandoffProblems(parseSources(t, otherArg))) == 0 {

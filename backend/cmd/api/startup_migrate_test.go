@@ -4,7 +4,7 @@
 // failure stops startup. The upgrade steps it carries, such as the sync sequence step (#1166, AC-17)
 // and the stored sync warning rewrite, are ordered inside schema.Migrate, whose own guard checks them.
 //
-// main builds its routes through buildRouter (platform TLS, D2), which waits for Redis and is the
+// main builds its routes through newAPIServer and buildRouter (platform TLS, D2), which waits for Redis and is the
 // only caller of routes.SetupRoutes in this package.
 
 package main
@@ -108,8 +108,9 @@ func firstCalls(fn *ast.FuncDecl) map[string]token.Pos {
 }
 
 // startupOrderProblems checks that main migrates before it builds the runner monitor or calls
-// buildRouter, that a migration failure stops startup, and that buildRouter is the only function
-// in the package that calls routes.SetupRoutes.
+// newAPIServer, the API's router and server assembly (audit feature 1a), that a migration failure
+// stops startup, that newAPIServer builds the router through buildRouter, and that buildRouter is the
+// only function in the package that calls routes.SetupRoutes.
 func startupOrderProblems(files map[string]*ast.File) []string {
 	var problems []string
 	mainFn := funcDecl(files, "main")
@@ -121,7 +122,7 @@ func startupOrderProblems(files map[string]*ast.File) []string {
 	if !ok {
 		return []string{"main does not call " + migrateStep}
 	}
-	for _, after := range []string{"runner.NewMonitorService", "buildRouter"} {
+	for _, after := range []string{"runner.NewMonitorService", "newAPIServer"} {
 		if pos, ok := first[after]; !ok || pos < step {
 			problems = append(problems, after+" runs before "+migrateStep+", or is missing")
 		}
@@ -159,6 +160,11 @@ func startupOrderProblems(files map[string]*ast.File) []string {
 			}
 		}
 	}
+	if fn := funcDecl(files, "newAPIServer"); fn == nil {
+		problems = append(problems, "the package has no newAPIServer")
+	} else if _, calls := firstCalls(fn)["buildRouter"]; !calls {
+		problems = append(problems, "newAPIServer does not call buildRouter")
+	}
 	if fn := funcDecl(files, "buildRouter"); fn == nil {
 		problems = append(problems, "the package has no buildRouter")
 	} else if _, calls := firstCalls(fn)["routes.SetupRoutes"]; !calls {
@@ -179,9 +185,9 @@ func TestStartupOrderGuardCatchesVariants(t *testing.T) {
 	srcs := packageSources(t)
 	early := mutated(t, srcs, "main.go",
 		"	// Migrate the database under the global migration lock",
-		"	_, _, _ = buildRouter(ctx, db, redisStartup, routeServices{})\n	// Migrate the database under the global migration lock")
+		"	_, _, _ = newAPIServer(ctx, config, db, redisStartup, routeServices{})\n	// Migrate the database under the global migration lock")
 	if len(startupOrderProblems(parseSources(t, early))) == 0 {
-		t.Error("the guard passed a main that calls buildRouter before " + migrateStep)
+		t.Error("the guard passed a main that calls newAPIServer before " + migrateStep)
 	}
 	second := mutated(t, srcs, "redis_startup.go",
 		"// waitForRedis is the startup wait",
@@ -191,8 +197,9 @@ func TestStartupOrderGuardCatchesVariants(t *testing.T) {
 	}
 }
 
-// signalContextProblems checks that main hands buildRouter, as its first argument, the context
-// signal.NotifyContext gave it, so a stop signal ends the Redis startup work (R-25 F-05).
+// signalContextProblems checks that main hands newAPIServer, as its first argument, the context
+// signal.NotifyContext gave it, and that newAPIServer hands its own context parameter to buildRouter,
+// so a stop signal ends the Redis startup work (R-25 F-05).
 func signalContextProblems(files map[string]*ast.File) []string {
 	mainFn := funcDecl(files, "main")
 	if mainFn == nil {
@@ -208,7 +215,7 @@ func signalContextProblems(files map[string]*ast.File) []string {
 				}
 			}
 		case *ast.CallExpr:
-			if id, ok := n.Fun.(*ast.Ident); ok && id.Name == "buildRouter" && len(n.Args) > 0 {
+			if id, ok := n.Fun.(*ast.Ident); ok && id.Name == "newAPIServer" && len(n.Args) > 0 {
 				if arg, ok := n.Args[0].(*ast.Ident); ok && arg.Name == "ctx" {
 					passed = true
 				}
@@ -217,7 +224,26 @@ func signalContextProblems(files map[string]*ast.File) []string {
 		return true
 	})
 	if !fromSignal || !passed {
-		return []string{"main must pass the ctx from signal.NotifyContext to buildRouter"}
+		return []string{"main must pass the ctx from signal.NotifyContext to newAPIServer"}
+	}
+	server := funcDecl(files, "newAPIServer")
+	if server == nil || len(server.Type.Params.List) == 0 || len(server.Type.Params.List[0].Names) == 0 {
+		return []string{"newAPIServer must take a context as its first parameter"}
+	}
+	param := server.Type.Params.List[0].Names[0].Name
+	forwarded := false
+	ast.Inspect(server, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok {
+			if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "buildRouter" && len(call.Args) > 0 {
+				if arg, ok := call.Args[0].(*ast.Ident); ok && arg.Name == param {
+					forwarded = true
+				}
+			}
+		}
+		return true
+	})
+	if !forwarded {
+		return []string{"newAPIServer must pass its context parameter to buildRouter"}
 	}
 	return nil
 }
@@ -228,12 +254,16 @@ func TestMainPassesItsSignalContextToTheRouter(t *testing.T) {
 	}
 }
 
-// TestSignalContextGuardCatchesVariants: the guard fails a main that hands buildRouter another
-// context.
+// TestSignalContextGuardCatchesVariants: the guard fails a main that hands newAPIServer another
+// context, and a newAPIServer that hands buildRouter another context than its own.
 func TestSignalContextGuardCatchesVariants(t *testing.T) {
 	srcs := packageSources(t)
-	other := mutated(t, srcs, "main.go", "buildRouter(ctx, db,", "buildRouter(context.Background(), db,")
+	other := mutated(t, srcs, "main.go", "newAPIServer(ctx, config,", "newAPIServer(context.Background(), config,")
 	if len(signalContextProblems(parseSources(t, other))) == 0 {
-		t.Error("the guard passed a main that gives buildRouter a context other than its signal context")
+		t.Error("the guard passed a main that gives newAPIServer a context other than its signal context")
+	}
+	inner := mutated(t, srcs, "main.go", "buildRouter(ctx, db, rs, s)", "buildRouter(context.Background(), db, rs, s)")
+	if len(signalContextProblems(parseSources(t, inner))) == 0 {
+		t.Error("the guard passed a newAPIServer that gives buildRouter a context other than its own")
 	}
 }
