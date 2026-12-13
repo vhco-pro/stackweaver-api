@@ -641,6 +641,9 @@ func loadConfigFile() (Config, bool, error) {
 func newAPIServer(ctx context.Context, config Config, db *gorm.DB, rs redisStartup, s routeServices) (*http.Server, *v2routes.AnsibleRouteServices, *queue.RedisQueue) {
 	s.options = append(append([]v2routes.Option{}, s.options...), v2routes.WithAuditVerifyLimits(config.Database.MaxOpenConns, config.Server.WriteTimeout))
 	router, ansibleServices, client := buildRouter(ctx, db, rs, s)
+	// An inventory hand write's lock wait is a third of the write timeout, so its busy answer arrives
+	// before the listener closes the response (#1165, D2).
+	settings.SetServerWriteTimeout(config.Server.WriteTimeout)
 	return &http.Server{
 		Addr:         serverListenAddr(config),
 		Handler:      router,
