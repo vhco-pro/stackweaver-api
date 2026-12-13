@@ -25,6 +25,7 @@ import (
 	"github.com/michielvha/stackweaver/backend/internal/services/auth"
 	"github.com/michielvha/stackweaver/backend/internal/services/platformadmin"
 	"github.com/michielvha/stackweaver/backend/internal/services/profile"
+	"github.com/michielvha/stackweaver/backend/internal/services/recoverytrust"
 	"github.com/michielvha/stackweaver/backend/internal/services/runner"
 	"github.com/michielvha/stackweaver/backend/internal/services/schema"
 	"github.com/michielvha/stackweaver/backend/internal/services/sessions"
@@ -504,6 +505,22 @@ func main() {
 		logger.Warn("Auth Proxy not initialized - ZITADEL_LOGIN_SERVICE_USER_TOKEN not set")
 	}
 
+	publicationCapacity, err := statePublicationCapacity(os.Getenv("STACKWEAVER_STATE_PUBLICATION_QUALIFICATION"), config.Server.ReadTimeout, config.Server.WriteTimeout)
+	if err != nil {
+		logger.Fatalf("Invalid state publication capacity: %v", err)
+	}
+
+	authorities, err := recoverytrust.Load(os.Getenv("STACKWEAVER_RUNTIME_AUTHORITY_FILE"))
+	if err != nil {
+		logger.Fatalf("Invalid runner recovery authorities: %v", err)
+	}
+	routeOptions := []v2routes.Option{
+		v2routes.WithPlatformAdmin(platformAdmin), v2routes.WithStateDisposal(ctx), v2routes.WithStatePublicationCapacity(publicationCapacity),
+	}
+	if authorities != nil {
+		routeOptions = append(routeOptions, v2routes.WithMutationAdmissionAuthority(authorities.Supervisors()),
+			v2routes.WithRunnerIsolationAuthority(authorities.Independent()))
+	}
 	// Setup routes and the HTTP server: the routes wait for Redis on ctx, and the audit verify routes
 	// get the configured pool size and write timeout (newAPIServer).
 	srv, ansibleServices, exchangeRedis := newAPIServer(ctx, config, db, redisStartup, routeServices{
@@ -514,7 +531,7 @@ func main() {
 		apiKey:           apiKeyService,
 		githubAppManager: githubAppManager,
 		authProxy:        authProxy,
-		options:          []v2routes.Option{v2routes.WithPlatformAdmin(platformAdmin)},
+		options:          routeOptions,
 	})
 	addr := srv.Addr
 
