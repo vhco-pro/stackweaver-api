@@ -8,6 +8,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -104,7 +105,7 @@ func newBudgetFixture(t *testing.T) *budgetFixture {
 // loopback port.
 type budgetServer struct {
 	base string
-	pool *sql.DB
+	db   *gorm.DB
 }
 
 func (b *budgetFixture) serve(t *testing.T, env map[string]string) *budgetServer {
@@ -158,7 +159,7 @@ func (b *budgetFixture) serve(t *testing.T, env map[string]string) *budgetServer
 	}
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Close(); _ = pool.Close() })
-	return &budgetServer{base: "http://" + ln.Addr().String(), pool: pool}
+	return &budgetServer{base: "http://" + ln.Addr().String(), db: db}
 }
 
 type budgetResponse struct {
@@ -180,7 +181,9 @@ func (s *budgetServer) verifyOrg(t *testing.T, b *budgetFixture) budgetResponse 
 // verifyPlatform asks for the platform chain's verification with the administrator's token.
 func (s *budgetServer) verifyPlatform(t *testing.T, b *budgetFixture) budgetResponse {
 	t.Helper()
-	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, s.base+budgetPlatformPath, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, s.base+budgetPlatformPath, nil)
 	req.Header.Set("Authorization", "Bearer "+b.adminTok)
 	return s.do(t, req)
 }
@@ -251,7 +254,11 @@ func (b *budgetFixture) waiting(t *testing.T) int {
 		b.watcher = watcher
 	}
 	var n int
-	b.watcher.Raw(`SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE c.relname = 'audit_logs' AND NOT l.granted`).Scan(&n)
+	if err := b.watcher.Raw(`SELECT count(*) FROM pg_locks
+		WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database())
+		  AND relation = 'public.audit_logs'::regclass AND NOT granted`).Scan(&n).Error; err != nil {
+		t.Fatalf("inspect blocked audit locks: %v", err)
+	}
 	return n
 }
 
@@ -298,23 +305,82 @@ func TestAuditVerifyBudget(t *testing.T) {
 
 	t.Run("the deadline follows the configured write timeout", func(t *testing.T) {
 		for _, c := range []struct {
-			write string // SERVER_WRITE_TIMEOUT, empty for the default of 30 seconds
+			name  string
+			write string
 			after time.Duration
-		}{{"", 15 * time.Second}, {"0", 20 * time.Second}} {
-			env := map[string]string{}
-			if c.write != "" {
-				env["SERVER_WRITE_TIMEOUT"] = c.write
-			}
-			s := b.serve(t, env)
-			release := b.holdLock(t)
-			r := s.verifyPlatform(t, b)
-			release()
-			if r.code != http.StatusServiceUnavailable || r.detail != budgetTimeout {
-				t.Errorf("write timeout %q: %d %q, want 503 %q", c.write, r.code, r.detail, budgetTimeout)
-			}
-			if r.took < c.after || r.took > c.after+5*time.Second {
-				t.Errorf("write timeout %q: answered after %s, want about %s", c.write, r.took, c.after)
-			}
+		}{
+			{"default", "", 15 * time.Second},
+			{"configured", "12s", 6 * time.Second},
+			{"disabled", "0", 20 * time.Second},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				s := b.serve(t, map[string]string{"SERVER_WRITE_TIMEOUT": c.write})
+				type lockQuery struct {
+					entered    time.Time
+					deadline   time.Time
+					entryErr   error
+					queryErr   error
+					contextErr error
+				}
+				observed := make(chan lockQuery, 1)
+				isAuditLock := func(tx *gorm.DB) bool {
+					return strings.HasSuffix(tx.Statement.SQL.String(), ".audit_chain_heads IN ACCESS SHARE MODE")
+				}
+				var query lockQuery
+				raw := s.db.Callback().Raw()
+				if err := raw.Before("gorm:raw").Register("audit:test_verify_lock_entry", func(tx *gorm.DB) {
+					if isAuditLock(tx) {
+						query.entered = time.Now()
+						query.deadline, _ = tx.Statement.Context.Deadline()
+						query.entryErr = tx.Statement.Context.Err()
+					}
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := raw.After("gorm:raw").Register("audit:test_verify_lock_result", func(tx *gorm.DB) {
+					if isAuditLock(tx) {
+						query.queryErr = tx.Error
+						query.contextErr = tx.Statement.Context.Err()
+						observed <- query
+					}
+				}); err != nil {
+					t.Fatal(err)
+				}
+				release := b.holdLock(t)
+				response := make(chan budgetResponse, 1)
+				done := make(chan struct{})
+				defer func() {
+					release()
+					<-done
+				}()
+				sent := time.Now()
+				go func() {
+					defer close(done)
+					response <- s.verifyPlatform(t, b)
+				}()
+				b.waitFor(t, 1)
+				r := <-response
+				if r.code != http.StatusServiceUnavailable || r.detail != budgetTimeout {
+					t.Errorf("verify: %d %q, want 503 %q", r.code, r.detail, budgetTimeout)
+				}
+				select {
+				case query := <-observed:
+					// The handler starts after the client sends and before it issues the lock.
+					if query.entered.IsZero() || query.deadline.Before(sent.Add(c.after)) || query.deadline.After(query.entered.Add(c.after)) {
+						t.Errorf("lock deadline = %v, want request handler start plus %v", query.deadline, c.after)
+					}
+					if query.entryErr != nil || !query.entered.Before(query.deadline) {
+						t.Errorf("audit lock entered at %v with deadline %v and context error %v, want a live context",
+							query.entered, query.deadline, query.entryErr)
+					}
+					if !errors.Is(query.queryErr, context.DeadlineExceeded) || !errors.Is(query.contextErr, context.DeadlineExceeded) {
+						t.Errorf("lock completed with query error %v and context error %v, want DeadlineExceeded",
+							query.queryErr, query.contextErr)
+					}
+				default:
+					t.Fatal("verification did not issue the audit table lock")
+				}
+			})
 		}
 	})
 
