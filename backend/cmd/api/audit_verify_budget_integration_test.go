@@ -171,7 +171,7 @@ type budgetResponse struct {
 // verifyOrg asks for the organization's verification as its owner, in a browser session.
 func (s *budgetServer) verifyOrg(t *testing.T, b *budgetFixture) budgetResponse {
 	t.Helper()
-	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, s.base+"/api/v2/organizations/"+b.org.Name+"/audit-events/actions/verify", nil)
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, s.base+"/api/v2/organizations/"+b.org.Name+"/audit-events/actions/verify", nil)
 	req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: b.session})
 	req.Header.Set("X-Stackweaver-CSRF", "1")
 	req.Header.Set("Origin", budgetOrigin)
@@ -226,19 +226,45 @@ func (b *budgetFixture) holdLock(t *testing.T) (release func()) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pool, _ := holder.DB()
-	conn, err := pool.Conn(context.Background())
+	pool, err := holder.DB()
 	if err != nil {
 		t.Fatal(err)
 	}
-	tx, err := conn.BeginTx(context.Background(), &sql.TxOptions{})
+	var conn *sql.Conn
+	var tx *sql.Tx
+	var once sync.Once
+	release = func() {
+		once.Do(func() {
+			if tx != nil {
+				if err := tx.Rollback(); err != nil {
+					t.Errorf("releasing the owned audit table lock: %v", err)
+				}
+			}
+			if conn != nil {
+				if err := conn.Close(); err != nil {
+					t.Errorf("returning the audit lock connection: %v", err)
+				}
+			}
+			if err := pool.Close(); err != nil {
+				t.Errorf("closing the audit lock pool: %v", err)
+			}
+		})
+	}
+	// The watcher can stop the subtest before its normal release point.
+	// Register ownership before checking out the holder connection.
+	t.Cleanup(release)
+	conn, err = pool.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err = conn.BeginTx(context.Background(), &sql.TxOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := tx.ExecContext(context.Background(), `LOCK TABLE public.audit_logs IN ACCESS EXCLUSIVE MODE`); err != nil {
 		t.Fatal(err)
 	}
-	return func() { _ = tx.Rollback(); _ = conn.Close(); _ = pool.Close() }
+	return release
 }
 
 // waiting is how many sessions wait for a lock on audit_logs: one per running verification.
@@ -388,6 +414,10 @@ func TestAuditVerifyBudget(t *testing.T) {
 		s := b.serve(t, nil)
 		release := b.holdLock(t)
 		var wg sync.WaitGroup
+		t.Cleanup(func() {
+			release()
+			wg.Wait()
+		})
 		b.start(t, s, 2, &wg)
 		for label, verify := range map[string]func(*testing.T, *budgetFixture) budgetResponse{"organization": s.verifyOrg, "platform": s.verifyPlatform} {
 			r := verify(t, b)
@@ -418,6 +448,10 @@ func TestAuditVerifyBudget(t *testing.T) {
 				s := b.serve(t, map[string]string{"DATABASE_MAX_OPEN_CONNS": c.conns})
 				release := b.holdLock(t)
 				var wg sync.WaitGroup
+				t.Cleanup(func() {
+					release()
+					wg.Wait()
+				})
 				b.start(t, s, c.running, &wg)
 				if r := s.verifyPlatform(t, b); r.code != http.StatusServiceUnavailable || r.detail != budgetBusy {
 					t.Errorf("pool %s: verification %d: %d %q, want 503 %q", c.conns, c.running+1, r.code, r.detail, budgetBusy)
