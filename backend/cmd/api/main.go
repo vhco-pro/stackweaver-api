@@ -479,6 +479,7 @@ func main() {
 			BFFClientID:               os.Getenv("ZITADEL_BFF_CLIENT_ID"),
 			BFFClientSecret:           os.Getenv("ZITADEL_BFF_CLIENT_SECRET"),
 			LoginTransactions:         browserSessionRepo,
+			MethodChanges:             auth.NewMethodChangeLock(db),
 			SignIn:                    authService,
 			BrowserSessions:           browserSessions,
 			ClientID:                  zitadelClientID,
@@ -501,6 +502,8 @@ func main() {
 		browserSessions.SetLiveness(auth.NewZitadelLiveness(browserSessionRepo, authProxy, browserSessions.Limits().Liveness))
 		// Sign-out and expiry end the Zitadel session too, through the same connection.
 		browserSessions.SetZitadel(authProxy)
+		// Team sync at sign-in reads the user's login providers through it as well.
+		authService.SetZitadelCaller(authProxy)
 	} else {
 		logger.Warn("Auth Proxy not initialized - ZITADEL_LOGIN_SERVICE_USER_TOKEN not set")
 	}
