@@ -140,7 +140,7 @@ func main() {
 	// Migrate the database under the global migration lock (#1119). A failure, a database a newer
 	// release migrated, or a stop signal ends the start here, before anything serves.
 	logger.Info("Running database migrations...")
-	if err := schema.Migrate(ctx, db, schema.Options{StateCrypto: stateCryptoFromEnv()}); err != nil {
+	if err := schema.Migrate(ctx, db, schema.Options{StateCrypto: stateCryptoFromEnv(), NotificationCrypto: ansibleCryptoFromEnv()}); err != nil {
 		logger.Fatalf("Failed to migrate the database: %v", err)
 	}
 

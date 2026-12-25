@@ -102,3 +102,19 @@ func stateCryptoFromEnv() *crypto.CryptoService {
 	}
 	return svc
 }
+
+// ansibleCryptoFromEnv is the crypto service of the Ansible engine's stored values, with the key
+// every reader of them resolves (encryptionkey.AnsibleKey), or nil without a usable key. The API's
+// own start seals stored notification channel configurations with it; the migrate command, which
+// may run while the previous release's API still serves, does not.
+func ansibleCryptoFromEnv() *crypto.CryptoService {
+	key := encryptionkey.Resolve(encryptionkey.AnsibleKey(os.Getenv))
+	if len(key) == 0 {
+		return nil
+	}
+	svc, err := crypto.NewCryptoService(key)
+	if err != nil {
+		return nil
+	}
+	return svc
+}
