@@ -18,6 +18,7 @@ import (
 
 	"github.com/michielvha/logger"
 	"github.com/michielvha/stackweaver/backend/internal/api/health"
+	"github.com/michielvha/stackweaver/backend/internal/api/middleware"
 	"github.com/michielvha/stackweaver/backend/internal/api/v2/handlers"
 	v2routes "github.com/michielvha/stackweaver/backend/internal/api/v2/routes"
 	"github.com/michielvha/stackweaver/backend/internal/services/apikey"
@@ -91,6 +92,9 @@ func main() {
 	config, fromFile, err := loadConfigFile()
 	if err != nil {
 		logger.Fatalf("Loading configuration: %v", err)
+	}
+	if _, err := middleware.ClientAddressPolicyFromEnv(); err != nil {
+		logger.Fatalf("Invalid client address settings: %v", err)
 	}
 	if !fromFile {
 		logger.Info("No config file found, using environment variables only")
