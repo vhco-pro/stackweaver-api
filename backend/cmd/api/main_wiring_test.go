@@ -55,3 +55,21 @@ func TestMain_BuildsNoAnsibleServicesOfItsOwn(t *testing.T) {
 		})
 	}
 }
+
+// The scheduler applies no job retention until main.go tells it how to open its connection (#1487).
+func TestMain_WiresTheRetentionDatabase(t *testing.T) {
+	f, err := parser.ParseFile(token.NewFileSet(), "main.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wired := false
+	ast.Inspect(f, func(n ast.Node) bool {
+		if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "SetRetentionDatabase" {
+			wired = true
+		}
+		return true
+	})
+	if !wired {
+		t.Error("main.go does not call SetRetentionDatabase, so expired Ansible jobs are never deleted")
+	}
+}

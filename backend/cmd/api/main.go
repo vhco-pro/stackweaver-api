@@ -550,6 +550,8 @@ func main() {
 	// it; the tick lock lets one at a time do a tick's work.
 	schedulerService := ansibleServices.Scheduler
 	schedulerService.SetCronEnabled(schedulerEnabled)
+	// Job retention opens one connection of its own for each pass, beside the pool (#1487).
+	schedulerService.SetRetentionDatabase(func() (*gorm.DB, error) { return repository.NewDatabase(config.Database) })
 	schedulerService.Start()
 	if schedulerEnabled {
 		logger.Info("Ansible scheduler started")
