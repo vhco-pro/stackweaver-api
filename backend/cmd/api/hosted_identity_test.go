@@ -72,6 +72,43 @@ func TestHostedIdentityFromEnv(t *testing.T) {
 	}
 }
 
+// The hosted binding's subscription (#1600, D3, AC-11): checked like a customer binding's, and without
+// effect when no hosted binding is configured.
+func TestHostedIdentitySubscription(t *testing.T) {
+	const variable = "STACKWEAVER_HOSTED_IDENTITY_AZURE_SUBSCRIPTION_ID"
+	const subscription = "aaaaaaaa-0000-4000-8000-000000000001"
+
+	env := validHostedEnv()
+	env[variable] = " " + subscription + " "
+	cfg, err := hostedIdentityFromEnv(hostedEnv(env))
+	if err != nil || cfg.AzureSubscriptionID != subscription {
+		t.Errorf("a valid subscription = %+v, %v; want %s", cfg, err, subscription)
+	}
+	if cfg, err := hostedIdentityFromEnv(hostedEnv(validHostedEnv())); err != nil || cfg.AzureSubscriptionID != "" {
+		t.Errorf("no subscription = %+v, %v; want none and no error", cfg, err)
+	}
+
+	env[variable] = "production"
+	if cfg, err := hostedIdentityFromEnv(hostedEnv(env)); err == nil || !strings.Contains(err.Error(), "azure-subscription-id must be a subscription ID (a UUID)") {
+		t.Errorf("an invalid subscription = %+v, %v; want the reason", cfg, err)
+	}
+	env["STACKWEAVER_HOSTED_IDENTITY_NAME"] = ""
+	if cfg, err := hostedIdentityFromEnv(hostedEnv(env)); err != nil || cfg != nil {
+		t.Errorf("an invalid subscription without a hosted binding = %+v, %v; want none and no error", cfg, err)
+	}
+
+	irsa := map[string]string{
+		"STACKWEAVER_HOSTED_IDENTITY_NAME":            "hosted-workload-identity",
+		"STACKWEAVER_HOSTED_IDENTITY_MECHANISM":       models.IdentityMechanismAWSIRSA,
+		"STACKWEAVER_HOSTED_IDENTITY_SERVICE_ACCOUNT": "stackweaver-hosted-identity",
+		"STACKWEAVER_HOSTED_IDENTITY_ANNOTATIONS":     `{"eks.amazonaws.com/role-arn":"arn:aws:iam::123456789012:role/hosted"}`,
+		variable: subscription,
+	}
+	if cfg, err := hostedIdentityFromEnv(hostedEnv(irsa)); err == nil || !strings.Contains(err.Error(), "applies only to a binding whose mechanism is azure-workload-identity") {
+		t.Errorf("a subscription on an aws-irsa binding = %+v, %v; want the reason", cfg, err)
+	}
+}
+
 // The annotations variable is a YAML mapping, and the chart's JSON rendering of that mapping
 // configures the same binding (#1113, D3, AC-07). A value that is not a mapping stops the API with
 // the reason.
