@@ -96,6 +96,10 @@ func main() {
 	if _, err := middleware.ClientAddressPolicyFromEnv(); err != nil {
 		logger.Fatalf("Invalid client address settings: %v", err)
 	}
+	// The largest time limit anyone may set also bounds how long a job token lives (#1618, D4).
+	if _, err := settings.RunTimeoutMax(os.Getenv); err != nil {
+		logger.Fatalf("Invalid time limit settings: %v", err)
+	}
 	if !fromFile {
 		logger.Info("No config file found, using environment variables only")
 	}
