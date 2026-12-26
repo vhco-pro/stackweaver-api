@@ -733,7 +733,8 @@ func TestBuildRouterStopsOnSignal(t *testing.T) {
 				}
 			case <-time.After(5 * time.Second):
 				_ = child.cmd.Process.Kill()
-				<-exited
+				err := <-exited
+				_ = err
 				t.Fatalf("the child still ran 5s after the signal:\n%s", child.output())
 			}
 			if n := s.acceptedAfter(signalled); n != 0 {
