@@ -48,7 +48,10 @@ func TestClaimsReachTheMetricsOfTheProcess(t *testing.T) {
 	user := &models.User{ID: uuid.New(), ZitadelSubject: "claims-" + tag, Email: "user-" + tag + "@example.invalid"}
 	pool := &models.AgentPool{ID: uuid.New(), OrganizationID: org.ID, Name: "claims-" + tag, Kind: models.AgentPoolKindCustomer}
 	runner := &models.Runner{ID: uuid.New(), OrganizationID: &org.ID, AgentPoolID: &pool.ID, Name: "claims-" + tag, Kind: models.AgentPoolKindCustomer, Status: models.RunnerStatusBusy}
-	execution := &models.RunnerJobExecution{ID: uuid.New(), RunnerID: runner.ID, JobID: uuid.New(), JobType: models.JobTypeAnsibleJob, Status: models.JobExecutionStatusRunning, StartedAt: &now}
+	execution := &models.RunnerJobExecution{
+		ID: uuid.New(), RunnerID: runner.ID, JobID: uuid.New(), JobType: models.JobTypeAnsibleJob,
+		Attempt: 1, Status: models.JobExecutionStatusRunning, StartedAt: &now,
+	}
 	t.Cleanup(func() {
 		db.Where("organization_id = ?", org.ID).Delete(&models.APIKey{})
 		db.Where("id = ?", execution.ID).Delete(&models.RunnerJobExecution{})
