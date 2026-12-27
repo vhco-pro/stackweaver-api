@@ -185,13 +185,13 @@ func TestStartupOrderGuardCatchesVariants(t *testing.T) {
 	srcs := packageSources(t)
 	early := mutated(t, srcs, "main.go",
 		"	// Migrate the database under the global migration lock",
-		"	_, _, _ = newAPIServer(ctx, config, db, redisStartup, routeServices{})\n	// Migrate the database under the global migration lock")
+		"	_, _, _ = newAPIServer(ctx, config, db, nil, redisStartup, routeServices{})\n	// Migrate the database under the global migration lock")
 	if len(startupOrderProblems(parseSources(t, early))) == 0 {
 		t.Error("the guard passed a main that calls newAPIServer before " + migrateStep)
 	}
 	second := mutated(t, srcs, "redis_startup.go",
 		"// waitForRedis is the startup wait",
-		"func otherRouter() { routes.SetupRoutes(nil, nil, queue.Prepared{}, nil, nil, nil, nil, nil, nil, nil) }\n\n// waitForRedis is the startup wait")
+		"func otherRouter() { routes.SetupRoutes(nil, nil, nil, queue.Prepared{}, nil, nil, nil, nil, nil, nil, nil) }\n\n// waitForRedis is the startup wait")
 	if len(startupOrderProblems(parseSources(t, second))) == 0 {
 		t.Error("the guard passed a second caller of routes.SetupRoutes")
 	}
@@ -262,7 +262,7 @@ func TestSignalContextGuardCatchesVariants(t *testing.T) {
 	if len(signalContextProblems(parseSources(t, other))) == 0 {
 		t.Error("the guard passed a main that gives newAPIServer a context other than its signal context")
 	}
-	inner := mutated(t, srcs, "main.go", "buildRouter(ctx, db, rs, s)", "buildRouter(context.Background(), db, rs, s)")
+	inner := mutated(t, srcs, "main.go", "buildRouter(ctx, db, ", "buildRouter(context.Background(), db, ")
 	if len(signalContextProblems(parseSources(t, inner))) == 0 {
 		t.Error("the guard passed a newAPIServer that gives buildRouter a context other than its own")
 	}

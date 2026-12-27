@@ -10,6 +10,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/michielvha/logger"
+	"github.com/michielvha/stackweaver/backend/internal/api/health"
+	"github.com/michielvha/stackweaver/backend/internal/api/metrics"
 	"github.com/michielvha/stackweaver/backend/internal/api/routes"
 	"github.com/michielvha/stackweaver/backend/internal/api/v2/handlers"
 	v2routes "github.com/michielvha/stackweaver/backend/internal/api/v2/routes"
@@ -74,6 +76,8 @@ type routeServices struct {
 	githubAppManager *vcs.GitHubAppManager
 	authProxy        *handlers.AuthProxy
 	options          []v2routes.Option
+	// metrics counts the server's requests and the claims that reports end; nil while metrics are off.
+	metrics *metrics.Metrics
 }
 
 // waitForRedis is the startup wait; tests replace it.
@@ -84,8 +88,9 @@ var waitForRedis = queue.WaitFor
 // client to the routes for the terraform login exchange, so a Redis that answered within the
 // window always leaves that route registered. An unreachable or unverifiable Redis is only logged:
 // the routes then register no exchange route, and the other Redis consumers degrade as they always
-// have. The returned client, which may be nil, belongs to the caller.
-func buildRouter(ctx context.Context, database *gorm.DB, rs redisStartup, svc routeServices) (*gin.Engine, *v2routes.AnsibleRouteServices, *queue.RedisQueue) {
+// have. probe is what /readyz pings, and only the routes' readiness handler gets it. The returned
+// client, which may be nil, belongs to the caller.
+func buildRouter(ctx context.Context, database *gorm.DB, probe health.Pinger, rs redisStartup, svc routeServices) (*gin.Engine, *v2routes.AnsibleRouteServices, *queue.RedisQueue) {
 	client, failed, err := waitForRedis(ctx, rs.prepared, rs.window)
 	if err != nil {
 		logger.Warnf("Redis startup wait: not connected after %d failed attempt(s), terraform login is disabled until the API restarts: %v", failed, err)
@@ -93,10 +98,10 @@ func buildRouter(ctx context.Context, database *gorm.DB, rs redisStartup, svc ro
 		logger.Infof("Redis startup wait: connected after %d failed attempt(s)", failed)
 	}
 	// The other Redis consumers' attempts run on ctx too, so a stop signal ends them at once.
-	opts := append([]v2routes.Option{v2routes.WithStartupContext(ctx)}, svc.options...)
+	opts := append([]v2routes.Option{v2routes.WithStartupContext(ctx), v2routes.WithMetrics(svc.metrics)}, svc.options...)
 	// SetupRoutes takes no context: its handlers run on request contexts, and ctx reaches the
 	// startup Redis attempts through WithStartupContext.
-	router, ansibleServices := routes.SetupRoutes(database, client, rs.prepared, //nolint:contextcheck // see above
+	router, ansibleServices := routes.SetupRoutes(database, probe, client, rs.prepared, //nolint:contextcheck // see above
 		svc.auth, svc.totp, svc.profile, svc.sessions, svc.apiKey, svc.githubAppManager, svc.authProxy, opts...)
 	return router, ansibleServices, client
 }

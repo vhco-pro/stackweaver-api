@@ -396,25 +396,44 @@ func TestHealthcheckIgnoresTheCredentialsFile(t *testing.T) {
 	}
 }
 
-// databaseHandoffProblems checks the wiring /readyz depends on: main hands the GORM handle
-// repository.NewDatabase returned to newAPIServer, which hands it to buildRouter, and buildRouter passes its own database parameter
-// as routes.SetupRoutes' first argument, whose db.DB() is the pool readiness pings
-// (TestMainPoolIsTheHandlesPool in the routes package).
+// identUses counts how often fn's body names name.
+func identUses(fn *ast.FuncDecl, name string) int {
+	n := 0
+	ast.Inspect(fn.Body, func(node ast.Node) bool {
+		if id, ok := node.(*ast.Ident); ok && id.Name == name {
+			n++
+		}
+		return true
+	})
+	return n
+}
+
+// databaseHandoffProblems checks how the API's two database handles reach the routes. main opens both
+// over the one connector it prepared and hands them to newAPIServer, which hands them to buildRouter,
+// and buildRouter passes its own database parameter as routes.SetupRoutes' first argument and its own
+// probe parameter, the connection /readyz pings, as the second. Nothing else names the probe, apart
+// from main closing it (TestProbeConnectionIsOnlyTheReadinessHandlers).
 func databaseHandoffProblems(files map[string]*ast.File) []string {
 	var problems []string
 	mainFn := funcDecl(files, "main")
 	if mainFn == nil {
 		return []string{"main.go has no main function"}
 	}
-	var dbFromNewDatabase, passedToBuildRouter bool
+	var dbOpened, probeOpened, passedToBuildRouter bool
 	ast.Inspect(mainFn, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.AssignStmt:
-			if call, ok := n.Rhs[0].(*ast.CallExpr); ok && isSelector(call.Fun, "repository", "NewDatabase") {
-				if id, ok := n.Lhs[0].(*ast.Ident); ok && id.Name == "db" {
-					dbFromNewDatabase = true
-				}
+			call, ok := n.Rhs[0].(*ast.CallExpr)
+			if !ok || len(call.Args) != 2 {
+				return true
 			}
+			id, _ := n.Lhs[0].(*ast.Ident)
+			over, _ := call.Args[1].(*ast.Ident)
+			if id == nil || over == nil || over.Name != "connector" {
+				return true
+			}
+			dbOpened = dbOpened || id.Name == "db" && isSelector(call.Fun, "repository", "OpenDatabase")
+			probeOpened = probeOpened || id.Name == "probe" && isSelector(call.Fun, "repository", "OpenProbe")
 		case *ast.CallExpr:
 			if id, ok := n.Fun.(*ast.Ident); ok && id.Name == "newAPIServer" && len(n.Args) > 2 {
 				if arg, ok := n.Args[2].(*ast.Ident); ok && arg.Name == "db" {
@@ -424,8 +443,12 @@ func databaseHandoffProblems(files map[string]*ast.File) []string {
 		}
 		return true
 	})
-	if !dbFromNewDatabase || !passedToBuildRouter {
-		problems = append(problems, "main must pass the db from repository.NewDatabase to newAPIServer")
+	if !dbOpened || !passedToBuildRouter {
+		problems = append(problems, "main must pass the db from repository.OpenDatabase on its connector to newAPIServer")
+	}
+	// Named where main opens it, passes it to newAPIServer and closes it.
+	if !probeOpened || identUses(mainFn, "probe") != 3 {
+		problems = append(problems, "main must open probe with repository.OpenProbe on its connector and only pass it to newAPIServer and close it")
 	}
 	// newAPIServer, the router and server assembly (audit feature 1a), hands its database on to
 	// buildRouter.
@@ -454,29 +477,44 @@ func databaseHandoffProblems(files map[string]*ast.File) []string {
 	if !forwarded {
 		problems = append(problems, "newAPIServer must pass its database parameter to buildRouter")
 	}
+	if server != nil && identUses(server, "probe") != 1 {
+		problems = append(problems, "newAPIServer must name its probe parameter once, to pass it to buildRouter")
+	}
 	build := funcDecl(files, "buildRouter")
-	param := ""
+	param, probeParam := "", ""
 	if build != nil {
 		for _, field := range build.Type.Params.List {
-			if star, ok := field.Type.(*ast.StarExpr); ok && isSelector(star.X, "gorm", "DB") && len(field.Names) > 0 {
+			if len(field.Names) == 0 {
+				continue
+			}
+			if star, ok := field.Type.(*ast.StarExpr); ok && isSelector(star.X, "gorm", "DB") {
 				param = field.Names[0].Name
+			}
+			if isSelector(field.Type, "health", "Pinger") {
+				probeParam = field.Names[0].Name
 			}
 		}
 	}
-	if param == "" {
-		return append(problems, "buildRouter takes no database parameter")
+	if param == "" || probeParam == "" {
+		return append(problems, "buildRouter takes no database parameter or no probe parameter")
 	}
-	passed := false
+	passed, probePassed := false, false
 	ast.Inspect(build, func(n ast.Node) bool {
-		if call, ok := n.(*ast.CallExpr); ok && isSelector(call.Fun, "routes", "SetupRoutes") && len(call.Args) > 0 {
+		if call, ok := n.(*ast.CallExpr); ok && isSelector(call.Fun, "routes", "SetupRoutes") && len(call.Args) > 1 {
 			if id, ok := call.Args[0].(*ast.Ident); ok && id.Name == param {
 				passed = true
+			}
+			if id, ok := call.Args[1].(*ast.Ident); ok && id.Name == probeParam {
+				probePassed = true
 			}
 		}
 		return true
 	})
 	if !passed {
 		problems = append(problems, "buildRouter must pass its database parameter as routes.SetupRoutes' first argument")
+	}
+	if !probePassed || identUses(build, probeParam) != 1 {
+		problems = append(problems, "buildRouter must pass its probe parameter as routes.SetupRoutes' second argument and to nothing else")
 	}
 	return problems
 }
@@ -488,20 +526,35 @@ func TestMainPassesItsDatabaseToTheRoutes(t *testing.T) {
 }
 
 // TestDatabaseHandoffGuardCatchesVariants: the guard fails a main that hands newAPIServer another
-// database, a newAPIServer that hands buildRouter another, and a buildRouter that hands the routes another value.
+// database, a newAPIServer that hands buildRouter another, and a buildRouter that hands the routes another
+// database or probe.
 func TestDatabaseHandoffGuardCatchesVariants(t *testing.T) {
 	srcs := packageSources(t)
-	otherDB := mutated(t, srcs, "main.go", "newAPIServer(ctx, config, db, redisStartup", "newAPIServer(ctx, config, nil, redisStartup")
+	otherDB := mutated(t, srcs, "main.go", "newAPIServer(ctx, config, db, probe", "newAPIServer(ctx, config, nil, probe")
 	if len(databaseHandoffProblems(parseSources(t, otherDB))) == 0 {
-		t.Error("the guard passed a main that gives newAPIServer a database other than NewDatabase's")
+		t.Error("the guard passed a main that gives newAPIServer a database other than OpenDatabase's")
 	}
-	innerDB := mutated(t, srcs, "main.go", "buildRouter(ctx, db, rs, s)", "buildRouter(ctx, nil, rs, s)")
+	innerDB := mutated(t, srcs, "main.go", "buildRouter(ctx, db, ", "buildRouter(ctx, nil, ")
 	if len(databaseHandoffProblems(parseSources(t, innerDB))) == 0 {
 		t.Error("the guard passed a newAPIServer that gives buildRouter another database")
 	}
-	otherArg := mutated(t, srcs, "redis_startup.go", "routes.SetupRoutes(database, client", "routes.SetupRoutes(nil, client")
+	otherArg := mutated(t, srcs, "redis_startup.go", "routes.SetupRoutes(database, probe", "routes.SetupRoutes(nil, probe")
 	if len(databaseHandoffProblems(parseSources(t, otherArg))) == 0 {
 		t.Error("the guard passed a buildRouter that gives routes.SetupRoutes another database")
+	}
+	otherProbe := mutated(t, srcs, "redis_startup.go", "routes.SetupRoutes(database, probe", "routes.SetupRoutes(database, nil")
+	if len(databaseHandoffProblems(parseSources(t, otherProbe))) == 0 {
+		t.Error("the guard passed a buildRouter that gives routes.SetupRoutes another probe connection")
+	}
+	for _, m := range []struct{ name, file, old, with string }{
+		{"main that reads the files again for the probe", "main.go", "repository.OpenProbe(config.Database, connector)", "repository.OpenProbe(config.Database, other)"},
+		{"main with a second user of the probe", "main.go", "	probe := repository.OpenProbe(config.Database, connector)\n", "	probe := repository.OpenProbe(config.Database, connector)\n	use(probe)\n"},
+		{"newAPIServer with a second user of the probe", "main.go", "	router, ansibleServices, client := buildRouter(", "	use(probe)\n	router, ansibleServices, client := buildRouter("},
+		{"buildRouter with a second user of the probe", "redis_startup.go", "	client, failed, err := waitForRedis(", "	use(probe)\n	client, failed, err := waitForRedis("},
+	} {
+		if len(databaseHandoffProblems(parseSources(t, mutated(t, srcs, m.file, m.old, m.with)))) == 0 {
+			t.Errorf("the guard passed a %s", m.name)
+		}
 	}
 }
 

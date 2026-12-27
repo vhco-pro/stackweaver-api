@@ -139,7 +139,7 @@ func TestMainChecksThePoolBeforeOpeningTheDatabase(t *testing.T) {
 			if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "checkDatabasePool" && checkAt == 0 {
 				checkAt = call.Pos()
 			}
-			if isSelector(call.Fun, "repository", "NewDatabase") && openAt == 0 {
+			if isSelector(call.Fun, "repository", "OpenDatabase") && openAt == 0 {
 				openAt = call.Pos()
 			}
 			return true
@@ -147,7 +147,7 @@ func TestMainChecksThePoolBeforeOpeningTheDatabase(t *testing.T) {
 		return false
 	})
 	if checkAt == 0 || openAt == 0 || checkAt > openAt {
-		t.Fatalf("main calls checkDatabasePool at %v and repository.NewDatabase at %v; want the check first", fset.Position(checkAt), fset.Position(openAt))
+		t.Fatalf("main calls checkDatabasePool at %v and repository.OpenDatabase at %v; want the check first", fset.Position(checkAt), fset.Position(openAt))
 	}
 }
 
