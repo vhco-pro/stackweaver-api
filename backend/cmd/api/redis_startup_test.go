@@ -271,7 +271,7 @@ func TestRouterChild(t *testing.T) {
 		}
 		return q, failed, err
 	}
-	router, _, client := buildRouter(ctx, nil, rs, routeServices{})
+	router, _, client := buildRouter(ctx, nil, nil, rs, routeServices{})
 	if ctx.Err() != nil {
 		// main stops here too: Stopped before serving.
 		fmt.Println("STOPPED")

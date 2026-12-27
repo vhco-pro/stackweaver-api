@@ -19,6 +19,7 @@ import (
 	"github.com/michielvha/logger"
 	"github.com/michielvha/stackweaver/backend/internal/api/health"
 	"github.com/michielvha/stackweaver/backend/internal/api/middleware"
+	"github.com/michielvha/stackweaver/backend/internal/api/routes"
 	"github.com/michielvha/stackweaver/backend/internal/api/v2/handlers"
 	v2routes "github.com/michielvha/stackweaver/backend/internal/api/v2/routes"
 	"github.com/michielvha/stackweaver/backend/internal/services/apikey"
@@ -52,6 +53,8 @@ type Config struct {
 		Port         int           `yaml:"port"`
 		ReadTimeout  time.Duration `yaml:"read_timeout"`
 		WriteTimeout time.Duration `yaml:"write_timeout"`
+		// MetricsAddr is where the API serves its metrics, from METRICS_ADDR alone. Empty is off.
+		MetricsAddr string `yaml:"-"`
 	} `yaml:"server"`
 	Database repository.Config `yaml:"database"`
 	Zitadel  struct {
@@ -120,8 +123,28 @@ func main() {
 		logger.Fatalf("Reading the Redis configuration: %v", err)
 	}
 
-	// Initialize database
-	db, err := repository.NewDatabase(config.Database)
+	// Initialize GitHub App Manager (loaded once at startup - like Terraform Enterprise). A
+	// configured key file that cannot be used stops the API here, before anything is contacted.
+	githubAppManager, err := vcs.NewGitHubAppManager()
+	switch {
+	case errors.Is(err, vcs.ErrGitHubAppKeyFile):
+		logger.Fatalf("Refusing to start: %v", err)
+	case err != nil:
+		logger.Warnf("Failed to initialize GitHub App Manager: %v (GitHub App features will be disabled)", err)
+		githubAppManager = nil
+	case githubAppManager != nil && githubAppManager.IsEnabled():
+		logger.Info("GitHub App Manager initialized successfully")
+	default:
+		logger.Info("GitHub App Manager not configured (set GITHUB_APP_ID, GITHUB_APP_NAME, and GITHUB_APP_PRIVATE_KEY to enable)")
+	}
+
+	// Initialize database. The pool and the readiness probe open their connections with one connector,
+	// so a certificate file replaced meanwhile cannot leave one of them working without the other.
+	connector, err := repository.Connector(config.Database)
+	if err != nil {
+		logger.Fatalf("Failed to prepare the database connection: %v", err)
+	}
+	db, err := repository.OpenDatabase(config.Database, connector)
 	if err != nil {
 		logger.Fatalf("Failed to connect to database: %v", err)
 	}
@@ -313,18 +336,6 @@ func main() {
 		logger.Errorf("Failed to reconcile the declared platform administrators: %v", err)
 	}
 	authService.SetPlatformAdminSeeder(platformAdmin)
-
-	// Initialize GitHub App Manager (loaded once at startup - like Terraform Enterprise)
-	githubAppManager, err := vcs.NewGitHubAppManager()
-	switch {
-	case err != nil:
-		logger.Warnf("Failed to initialize GitHub App Manager: %v (GitHub App features will be disabled)", err)
-		githubAppManager = nil
-	case githubAppManager != nil && githubAppManager.IsEnabled():
-		logger.Info("GitHub App Manager initialized successfully")
-	default:
-		logger.Info("GitHub App Manager not configured (set GITHUB_APP_ID, GITHUB_APP_NAME, and GITHUB_APP_PRIVATE_KEY to enable)")
-	}
 
 	// ANSIBLE_SCHEDULER_ENABLED=false stops schedules firing on their cron. The scheduler itself is
 	// the one the routes build, started below in both modes: held jobs, workflows, schedule outcomes
@@ -532,9 +543,14 @@ func main() {
 		routeOptions = append(routeOptions, v2routes.WithMutationAdmissionAuthority(authorities.Supervisors()),
 			v2routes.WithRunnerIsolationAuthority(authorities.Independent()))
 	}
+	probe := repository.OpenProbe(config.Database, connector)
+	apiMetrics, err := newMetrics(config, db, connector)
+	if err != nil {
+		logger.Fatalf("Setting up metrics: %v", err)
+	}
 	// Setup routes and the HTTP server: the routes wait for Redis on ctx, and the audit verify routes
 	// get the configured pool size and write timeout (newAPIServer).
-	srv, ansibleServices, exchangeRedis := newAPIServer(ctx, config, db, redisStartup, routeServices{
+	srv, ansibleServices, exchangeRedis := newAPIServer(ctx, config, db, probe, redisStartup, routeServices{
 		auth:             authService,
 		totp:             totpService,
 		profile:          profileService,
@@ -543,8 +559,8 @@ func main() {
 		githubAppManager: githubAppManager,
 		authProxy:        authProxy,
 		options:          routeOptions,
+		metrics:          apiMetrics,
 	})
-	addr := srv.Addr
 
 	// One scheduler, the routes' own: run now and the tick share its services. Every replica runs
 	// it; the tick lock lets one at a time do a tick's work.
@@ -572,13 +588,11 @@ func main() {
 		logger.Fatalf("Stopped before serving: %v", context.Cause(ctx))
 	}
 
-	// Start server in goroutine
-	go func() {
-		logger.Infof("Server starting on %s", addr)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			logger.Fatalf("Server failed to start: %v", err)
-		}
-	}()
+	servers, err := bindServers(ctx, srv, newMetricsServer(config, apiMetrics))
+	if err != nil {
+		logger.Fatalf("Server failed to start: %v", err)
+	}
+	servers.serve(func(err error) { logger.Fatalf("Server failed to start: %v", err) })
 
 	// Wait for interrupt signal
 	<-ctx.Done()
@@ -605,13 +619,15 @@ func main() {
 	}
 
 	// Graceful shutdown
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		cancel()
+	if err := servers.shutdown(5 * time.Second); err != nil {
 		logger.Fatalf("Server forced to shutdown: %v", err)
 	}
-	cancel()
+
+	closeMetrics(apiMetrics)
+	// No /readyz is left to ping on the probe's connection.
+	if err := probe.Close(); err != nil {
+		logger.Warnf("Closing the database connection of /readyz: %v", err)
+	}
 
 	// The terraform login exchange's client outlives every request; close it once the server has
 	// drained.
@@ -664,19 +680,20 @@ func loadConfigFile() (Config, bool, error) {
 // wildcard.
 // routeServices are the services the API's routes are built from.
 // newAPIServer assembles the API's router and HTTP server from the loaded configuration through
-// buildRouter, which waits for Redis on ctx: the audit verify routes get the configured pool size and
-// write timeout unchanged, and the server the configured read and write timeouts (audit feature 1a, D4
-// Verification budget). main serves it, and TestAuditVerifyBudget drives the same assembly. The
+// buildRouter, which waits for Redis on ctx: the readiness check gets probe, a connection of its own
+// (repository.OpenProbe) that the caller closes once the server has drained, the audit verify routes
+// get the configured pool size and write timeout unchanged, and the server the configured read and
+// write timeouts (audit feature 1a, D4 Verification budget). main serves it, and TestAuditVerifyBudget drives the same assembly. The
 // returned Redis client, which may be nil, belongs to the caller.
-func newAPIServer(ctx context.Context, config Config, db *gorm.DB, rs redisStartup, s routeServices) (*http.Server, *v2routes.AnsibleRouteServices, *queue.RedisQueue) {
+func newAPIServer(ctx context.Context, config Config, db *gorm.DB, probe health.Pinger, rs redisStartup, s routeServices) (*http.Server, *v2routes.AnsibleRouteServices, *queue.RedisQueue) {
 	s.options = append(append([]v2routes.Option{}, s.options...), v2routes.WithAuditVerifyLimits(config.Database.MaxOpenConns, config.Server.WriteTimeout))
-	router, ansibleServices, client := buildRouter(ctx, db, rs, s)
+	router, ansibleServices, client := buildRouter(ctx, db, probe, rs, s)
 	// An inventory hand write's lock wait is a third of the write timeout, so its busy answer arrives
 	// before the listener closes the response (#1165, D2).
 	settings.SetServerWriteTimeout(config.Server.WriteTimeout)
 	return &http.Server{
 		Addr:         serverListenAddr(config),
-		Handler:      router,
+		Handler:      routes.Measured(router, s.metrics),
 		ReadTimeout:  config.Server.ReadTimeout,
 		WriteTimeout: config.Server.WriteTimeout,
 	}, ansibleServices, client
@@ -768,6 +785,8 @@ func applyEnvOverrides(config *Config) {
 			config.Server.WriteTimeout = d
 		}
 	}
+
+	config.Server.MetricsAddr = os.Getenv("METRICS_ADDR")
 
 	// Database
 	if v := os.Getenv("DATABASE_HOST"); v != "" {

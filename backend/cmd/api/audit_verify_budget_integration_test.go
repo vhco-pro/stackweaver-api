@@ -146,7 +146,7 @@ func (b *budgetFixture) serve(t *testing.T, env map[string]string) *budgetServer
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, _, redisClient := newAPIServer(t.Context(), config, db, rs, routeServices{auth: authService, apiKey: keys, options: []v2routes.Option{v2routes.WithPlatformAdmin(admins)}})
+	srv, _, redisClient := newAPIServer(t.Context(), config, db, nil, rs, routeServices{auth: authService, apiKey: keys, options: []v2routes.Option{v2routes.WithPlatformAdmin(admins)}})
 	if redisClient != nil {
 		t.Cleanup(func() { _ = redisClient.Close() })
 	}
