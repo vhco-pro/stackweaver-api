@@ -41,6 +41,7 @@ import (
 	"github.com/michielvha/stackweaver/core/repository"
 	"github.com/michielvha/stackweaver/core/services/encryptionkey"
 	"github.com/michielvha/stackweaver/core/services/vcs"
+	"github.com/michielvha/stackweaver/core/services/vcs/gitremote"
 	"github.com/michielvha/stackweaver/core/settings"
 	"github.com/michielvha/stackweaver/core/tofu"
 	"gopkg.in/yaml.v3"
@@ -87,6 +88,9 @@ func main() {
 	// Initialize logger first (reads LOG_LEVEL from environment)
 	logLevel := os.Getenv("LOG_LEVEL")
 	logger.Init(logLevel)
+	if _, err := gitremote.PrivateHostsFromEnv(); err != nil {
+		logger.Fatalf("Configuring Generic Git: %v", err)
+	}
 
 	// One signal context for the whole process (#1119): it bounds the migration, is checked before
 	// serving, and ends the server. A signal before serving exits 1 at the next of those points.
@@ -98,6 +102,9 @@ func main() {
 	}
 	if _, err := middleware.ClientAddressPolicyFromEnv(); err != nil {
 		logger.Fatalf("Invalid client address settings: %v", err)
+	}
+	if _, err := settings.DeploymentProviderLockMode(os.Getenv); err != nil {
+		logger.Fatalf("Invalid provider lock settings: %v", err)
 	}
 	// The largest time limit anyone may set also bounds how long a job token lives (#1618, D4).
 	if _, err := settings.RunTimeoutMax(os.Getenv); err != nil {
