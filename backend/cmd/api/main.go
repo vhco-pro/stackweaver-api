@@ -34,6 +34,7 @@ import (
 	teamsync "github.com/michielvha/stackweaver/backend/internal/services/team_sync"
 	"github.com/michielvha/stackweaver/backend/internal/services/terraform"
 	"github.com/michielvha/stackweaver/backend/internal/services/totp"
+	"github.com/michielvha/stackweaver/backend/internal/services/usage"
 	"github.com/michielvha/stackweaver/core/crypto"
 	"github.com/michielvha/stackweaver/core/envfile"
 	"github.com/michielvha/stackweaver/core/models"
@@ -544,6 +545,7 @@ func main() {
 		logger.Fatalf("Invalid runner recovery authorities: %v", err)
 	}
 	routeOptions := []v2routes.Option{
+		v2routes.WithRegistryPublishLimiter(handlers.NewRegistryPublishLimiter()),
 		v2routes.WithPlatformAdmin(platformAdmin), v2routes.WithStateDisposal(ctx), v2routes.WithStatePublicationCapacity(publicationCapacity),
 	}
 	if authorities != nil {
@@ -555,6 +557,15 @@ func main() {
 	if err != nil {
 		logger.Fatalf("Setting up metrics: %v", err)
 	}
+	var usageReporter usage.Reporter
+	if apiMetrics != nil {
+		usageReporter = apiMetrics
+	}
+	usageDone := make(chan struct{})
+	go func() {
+		defer close(usageDone)
+		usage.NewReconciler(db, logger.Get(), usageReporter).Run(ctx)
+	}()
 	// Setup routes and the HTTP server: the routes wait for Redis on ctx, and the audit verify routes
 	// get the configured pool size and write timeout (newAPIServer).
 	srv, ansibleServices, exchangeRedis := newAPIServer(ctx, config, db, probe, redisStartup, routeServices{
@@ -609,6 +620,7 @@ func main() {
 
 	stopSweeper()
 	<-sweeperDone
+	<-usageDone
 
 	schedulerService.Stop()
 	logger.Info("Ansible scheduler stopped")
