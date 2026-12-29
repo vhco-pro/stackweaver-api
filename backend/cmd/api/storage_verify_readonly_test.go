@@ -104,7 +104,7 @@ func TestStorageVerifyReadOnlyS3(t *testing.T) {
 			case "bucket":
 				require.Equal(t, []string{"bucket"}, requests)
 				require.Empty(t, stdout.String())
-				require.Contains(t, stderr.String(), "opening the existing bucket")
+				require.Contains(t, stderr.String(), causeMissing)
 			case "stat":
 				require.Equal(t, []string{"bucket", "stat"}, requests)
 			default:

@@ -621,9 +621,9 @@ func main() {
 		defer close(usageDone)
 		usage.NewReconciler(db, logger.Get(), usageReporter).Run(ctx)
 	}()
-	// Setup routes and the HTTP server: the routes wait for Redis on ctx, and the audit verify routes
-	// get the configured pool size and write timeout (newAPIServer).
-	srv, ansibleServices, exchangeRedis := newAPIServer(ctx, config, db, probe, redisStartup, routeServices{
+	// Assemble the server after the Redis wait and storage check. The audit verify routes get
+	// the configured pool size and write timeout.
+	srv, ansibleServices, exchangeRedis, err := newAPIServer(ctx, config, db, probe, redisStartup, routeServices{
 		auth:             authService,
 		totp:             totpService,
 		profile:          profileService,
@@ -634,6 +634,12 @@ func main() {
 		options:          routeOptions,
 		metrics:          apiMetrics,
 	})
+	if err != nil {
+		if ctx.Err() != nil {
+			logger.Fatalf("Stopped before serving: %v", context.Cause(ctx))
+		}
+		logger.Fatalf("Opening API storage: %v", err)
+	}
 
 	// One scheduler, the routes' own: run now and the tick share its services. Every replica runs
 	// it; the tick lock lets one at a time do a tick's work.
@@ -779,15 +785,16 @@ func loadConfigFile() (Config, bool, error) {
 // serverListenAddr is the address the server binds: IPv6 hosts bracketed, an empty host the IPv4
 // wildcard.
 // routeServices are the services the API's routes are built from.
-// newAPIServer assembles the API's router and HTTP server from the loaded configuration through
-// buildRouter, which waits for Redis on ctx: the readiness check gets probe, a connection of its own
-// (repository.OpenProbe) that the caller closes once the server has drained, the audit verify routes
-// get the configured pool size and write timeout unchanged, and the server the configured read and
-// write timeouts (audit feature 1a, D4 Verification budget). main serves it, and TestAuditVerifyBudget drives the same assembly. The
-// returned Redis client, which may be nil, belongs to the caller.
-func newAPIServer(ctx context.Context, config Config, db *gorm.DB, probe health.Pinger, rs redisStartup, s routeServices) (*http.Server, *v2routes.AnsibleRouteServices, *queue.RedisQueue) {
+// newAPIServer assembles the router and HTTP server through buildRouter, which waits for Redis
+// and storage on ctx. The readiness check gets the caller's probe connection. The audit verify
+// routes get the configured pool size and write timeout. The caller owns the returned Redis
+// client, which may be nil.
+func newAPIServer(ctx context.Context, config Config, db *gorm.DB, probe health.Pinger, rs redisStartup, s routeServices) (*http.Server, *v2routes.AnsibleRouteServices, *queue.RedisQueue, error) {
 	s.options = append(append([]v2routes.Option{}, s.options...), v2routes.WithAuditVerifyLimits(config.Database.MaxOpenConns, config.Server.WriteTimeout))
-	router, ansibleServices, client := buildRouter(ctx, db, probe, rs, s)
+	router, ansibleServices, client, err := buildRouter(ctx, db, probe, rs, s)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	// An inventory hand write's lock wait is a third of the write timeout, so its busy answer arrives
 	// before the listener closes the response (#1165, D2).
 	settings.SetServerWriteTimeout(config.Server.WriteTimeout)
@@ -796,7 +803,7 @@ func newAPIServer(ctx context.Context, config Config, db *gorm.DB, probe health.
 		Handler:      routes.Measured(router, s.metrics),
 		ReadTimeout:  config.Server.ReadTimeout,
 		WriteTimeout: config.Server.WriteTimeout,
-	}, ansibleServices, client
+	}, ansibleServices, client, nil
 }
 
 func serverListenAddr(config Config) string {

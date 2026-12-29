@@ -62,7 +62,11 @@ func boundTestServers(t *testing.T, config Config, m *metrics.Metrics) (*apiServ
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, _, redisClient := newAPIServer(t.Context(), config, nil, nil, rs, routeServices{metrics: m})
+	bypassStorageStartup(t)
+	srv, _, redisClient, err := newAPIServer(t.Context(), config, nil, nil, rs, routeServices{metrics: m})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if redisClient != nil {
 		t.Cleanup(func() { _ = redisClient.Close() })
 	}

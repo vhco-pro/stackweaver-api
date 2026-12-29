@@ -549,7 +549,7 @@ func TestDatabaseHandoffGuardCatchesVariants(t *testing.T) {
 	for _, m := range []struct{ name, file, old, with string }{
 		{"main that reads the files again for the probe", "main.go", "repository.OpenProbe(config.Database, connector)", "repository.OpenProbe(config.Database, other)"},
 		{"main with a second user of the probe", "main.go", "	probe := repository.OpenProbe(config.Database, connector)\n", "	probe := repository.OpenProbe(config.Database, connector)\n	use(probe)\n"},
-		{"newAPIServer with a second user of the probe", "main.go", "	router, ansibleServices, client := buildRouter(", "	use(probe)\n	router, ansibleServices, client := buildRouter("},
+		{"newAPIServer with a second user of the probe", "main.go", "	router, ansibleServices, client, err := buildRouter(", "	use(probe)\n	router, ansibleServices, client, err := buildRouter("},
 		{"buildRouter with a second user of the probe", "redis_startup.go", "	client, failed, err := waitForRedis(", "	use(probe)\n	client, failed, err := waitForRedis("},
 	} {
 		if len(databaseHandoffProblems(parseSources(t, mutated(t, srcs, m.file, m.old, m.with)))) == 0 {

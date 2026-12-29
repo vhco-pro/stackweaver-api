@@ -77,7 +77,11 @@ func TestClaimsReachTheMetricsOfTheProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := metrics.New()
-	srv, _, redisClient := newAPIServer(t.Context(), defaultConfig(), db, nil, rs, routeServices{auth: authService, apiKey: keys, metrics: m})
+	bypassStorageStartup(t)
+	srv, _, redisClient, err := newAPIServer(t.Context(), defaultConfig(), db, nil, rs, routeServices{auth: authService, apiKey: keys, metrics: m})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if redisClient != nil {
 		t.Cleanup(func() { _ = redisClient.Close() })
 	}
