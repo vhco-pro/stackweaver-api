@@ -22,6 +22,7 @@ import (
 	"github.com/michielvha/stackweaver/backend/internal/services/totp"
 	"github.com/michielvha/stackweaver/core/queue"
 	"github.com/michielvha/stackweaver/core/services/vcs"
+	"github.com/michielvha/stackweaver/core/storage"
 	"gorm.io/gorm"
 )
 
@@ -88,8 +89,9 @@ var waitForRedis = queue.WaitFor
 // client to the routes for the terraform login exchange, so a Redis that answered within the
 // window always leaves that route registered. An unreachable or unverifiable Redis is only logged:
 // the routes then register no exchange route, and the other Redis consumers degrade as they always
-// have. probe is what /readyz pings, and only the routes' readiness handler gets it. The returned
-// client, which may be nil, belongs to the caller.
+// have. Object storage that does not answer is retried on ctx for as long as it takes, and /readyz
+// reports it until then (reconnectingStorage). probe is what /readyz pings, and only the routes'
+// readiness handler gets it. The returned client, which may be nil, belongs to the caller.
 func buildRouter(ctx context.Context, database *gorm.DB, probe health.Pinger, rs redisStartup, svc routeServices) (*gin.Engine, *v2routes.AnsibleRouteServices, *queue.RedisQueue) {
 	client, failed, err := waitForRedis(ctx, rs.prepared, rs.window)
 	if err != nil {
@@ -99,6 +101,7 @@ func buildRouter(ctx context.Context, database *gorm.DB, probe health.Pinger, rs
 	}
 	// The other Redis consumers' attempts run on ctx too, so a stop signal ends them at once.
 	opts := append([]v2routes.Option{v2routes.WithStartupContext(ctx), v2routes.WithMetrics(svc.metrics)}, svc.options...)
+	opts = append(opts, v2routes.WithStorage(connectStorage(ctx, storage.ConfigFromEnv())))
 	// SetupRoutes takes no context: its handlers run on request contexts, and ctx reaches the
 	// startup Redis attempts through WithStartupContext.
 	router, ansibleServices := routes.SetupRoutes(database, probe, client, rs.prepared, //nolint:contextcheck // see above

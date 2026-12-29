@@ -63,10 +63,14 @@ func TestProbeConnectionIsOnlyTheReadinessHandlers(t *testing.T) {
 	}
 	for k, v := range map[string]string{
 		"CONFIG_PATH": "", "SERVER_WRITE_TIMEOUT": "", "DATABASE_MAX_OPEN_CONNS": "",
-		"STORAGE_BACKEND": "disabled", "DEV_INSECURE_KEY": "1", "RATE_LIMIT_RPS": "100000", "RATE_LIMIT_BURST": "100000",
+		"DEV_INSECURE_KEY": "1", "RATE_LIMIT_RPS": "100000", "RATE_LIMIT_BURST": "100000",
 	} {
 		t.Setenv(k, v)
 	}
+	// /readyz also waits for object storage, so the server needs one that answers.
+	store := httptest.NewServer(&fakeBucket{objects: map[string][]byte{}})
+	t.Cleanup(store.Close)
+	useStorageAt(t, strings.TrimPrefix(store.URL, "http://"))
 	config, err := loadConfig()
 	if err != nil {
 		t.Fatal(err)
