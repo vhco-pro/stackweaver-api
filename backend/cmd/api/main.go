@@ -108,6 +108,10 @@ func main() {
 	// serving, and ends the server. A signal before serving exits 1 at the next of those points.
 	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 
+	if err := checkDeploymentGalaxyServers(); err != nil {
+		logger.Fatalf("Checking deployment Galaxy servers: %v", err)
+	}
+
 	config, fromFile, err := loadConfigFile()
 	if err != nil {
 		logger.Fatalf("Loading configuration: %v", err)
@@ -133,6 +137,10 @@ func main() {
 	// The audit schema is process-wide and fixed by its first read, so it is set before any query.
 	if err := configureAuditSchema(config.Database); err != nil {
 		logger.Fatalf("startup: %v", err)
+	}
+	migrationLogin, err := migrationLoginFromEnv(os.Getenv)
+	if err != nil {
+		logger.Fatalf("Reading the migration login: %v", err)
 	}
 
 	// Redis settings are checked before anything is contacted: a malformed or refused setting, or an
@@ -196,20 +204,24 @@ func main() {
 	// Migrate the database under the global migration lock (#1119). A failure, a database a newer
 	// release migrated, or a stop signal ends the start here, before anything serves.
 	logger.Info("Running database migrations...")
-	if err := schema.Migrate(ctx, db, schema.Options{StateCrypto: stateCryptoFromEnv(), NotificationCrypto: ansibleCryptoFromEnv()}); err != nil {
-		logger.Fatalf("Failed to migrate the database: %v", err)
+	if err := migrateDatabase(ctx, db, config.Database, migrationLogin, schema.Options{StateCrypto: stateCryptoFromEnv(), NotificationCrypto: ansibleCryptoFromEnv()}); err != nil {
+		logger.Fatalf("Migrating the database: %v", err)
 	}
 
-	// Seal the plan JSON of runs stored before encryption at rest (#933, AC73). It runs beside the
-	// API, which reads both forms meanwhile, and resumes at the next start if it stops part way.
+	if onMigrated != nil {
+		onMigrated(db)
+	}
+	if err := probeAuditAccess(ctx, db); err != nil {
+		logger.Fatalf("startup: %v", err)
+	}
+
+	// Only now: the migration's own login, when there is one, has no session left.
+	planOutputsSealed := startPlanOutputSealing(ctx, db)
+
+	// Older notification rows remain readable while their destinations are sealed.
 	go func() {
-		n, err := repository.NewRunRepository(db).SealPlanOutputs(context.Background(), 100)
-		if err != nil {
-			logger.Warnf("Sealing the plan output of earlier runs stopped after %d runs: %v", n, err)
-			return
-		}
-		if n > 0 {
-			logger.Infof("Sealed the plan output of %d earlier runs at rest", n)
+		if err := repository.NewNotificationConfigurationRepository(db).SealURLs(ctx, planSealer); err != nil && ctx.Err() == nil {
+			logger.Warnf("Sealing stored notification destinations: %v", err)
 		}
 	}()
 
@@ -289,7 +301,7 @@ func main() {
 	}
 	// AUD-012: register the Stackweaver client_ids an access token may carry in `aud`. The only
 	// access token the API verifies is the one received at browser sign-in, issued to the BFF
-	// client, verified once to read its sso_groups claim; the API client id covers any future
+	// client, verified once and none of its claims read; the API client id covers any future
 	// service-to-service token. Tokens for other clients on the same Zitadel instance are rejected.
 	authService.RegisterAudience(zitadelClientID)
 	authService.RegisterAudience(os.Getenv("ZITADEL_BFF_CLIENT_ID"))
@@ -353,13 +365,8 @@ func main() {
 	authService.SetIdentityStore(repository.NewUserIdentityRepository(db), enforcedStaleness)
 	authService.SetBrowserSessions(browserSessions)
 
-	// Initialize TeamSync service for automatic SSO team assignment
+	// SSO team sync is applied by the auth proxy at the identity provider check, below.
 	teamSyncConfig := teamsync.ConfigFromEnv()
-	teamSyncService := teamsync.NewService(teamSyncConfig, teamRepo, orgRepo)
-	authService.SetTeamSyncer(teamSyncService)
-	if teamSyncConfig.Enabled {
-		logger.Info("SSO team sync enabled")
-	}
 
 	// The platform administrator (#132): the deployment's declared list is applied at every
 	// sign-in, and a removal takes effect here, at the restart that loads the new list.
@@ -551,17 +558,24 @@ func main() {
 			DecoySecret:               decoySecret,
 			LoginNameLockoutThreshold: lockoutThreshold,
 			LoginNameLockoutWindow:    lockoutWindow,
+			ServerWriteTimeout:        config.Server.WriteTimeout,
 		})
 		logger.Info("Auth Proxy initialized for custom login UI")
+		// Each sign-in through an identity provider applies that provider's groups answer to the
+		// user's SSO memberships. The proxy also answers which login providers a user is offered.
+		authProxy.EnableTeamSync(teamsync.NewService(teamSyncConfig, db, svcaudit.New(db), authProxy), userRepo, teamsync.AlwaysAssertedIDPsFromEnv())
+		if teamSyncConfig.Enabled {
+			logger.Info("SSO team sync enabled")
+			if teamSyncConfig.FollowSoleProvider {
+				logger.Warn("OIDC_TEAMS_FOLLOW_SOLE_PROVIDER is on: a team without an SSO provider ID follows the sole login provider of the signing-in user's Zitadel organization. Use it only on an installation with one tenant")
+			}
+		}
 		// Browser sessions are checked against Zitadel through the proxy's connection, with the
 		// login service account, once per liveness interval.
 		browserSessions.SetLiveness(auth.NewZitadelLiveness(browserSessionRepo, authProxy, browserSessions.Limits().Liveness))
 		// Sign-out and expiry end the Zitadel session too, through the same connection.
 		browserSessions.SetZitadel(authProxy)
-		// Team sync at sign-in reads the user's login providers through it as well.
-		authService.SetZitadelCaller(authProxy)
-		// Personal tokens follow their owner's Zitadel state, read through the same connection with
-		// the login service account; every transition is audited in its recording (#1128, D3, D6).
+		// Personal tokens follow the owner's Zitadel state through the proxy connection.
 		_, identityLine := identityStartup(true, identityInterval, identityMaxStaleness)
 		logger.Info(identityLine)
 		identitySweep = auth.NewIdentitySweep(repository.NewUserIdentityRepository(db), authProxy, svcaudit.New(db), identityInterval, identityMaxStaleness)
@@ -569,6 +583,9 @@ func main() {
 		logger.Warn("Auth Proxy not initialized - ZITADEL_LOGIN_SERVICE_USER_TOKEN not set")
 		_, identityLine := identityStartup(false, identityInterval, identityMaxStaleness)
 		logger.Warn(identityLine)
+		if teamSyncConfig.Enabled {
+			logger.Warn("SSO team sync is enabled but cannot run: it is applied by the auth proxy")
+		}
 	}
 
 	publicationCapacity, err := statePublicationCapacity(os.Getenv("STACKWEAVER_STATE_PUBLICATION_QUALIFICATION"), config.Server.ReadTimeout, config.Server.WriteTimeout)
@@ -584,6 +601,7 @@ func main() {
 		v2routes.WithRegistryPublishLimiter(handlers.NewRegistryPublishLimiter()),
 		v2routes.WithVCSPollingEnabled(pollSettings.Enabled),
 		v2routes.WithPlatformAdmin(platformAdmin), v2routes.WithStateDisposal(ctx), v2routes.WithStatePublicationCapacity(publicationCapacity),
+		v2routes.WithAuditProtection(migrationLogin.protection()),
 	}
 	if authorities != nil {
 		routeOptions = append(routeOptions, v2routes.WithMutationAdmissionAuthority(authorities.Supervisors()),
@@ -684,8 +702,20 @@ func main() {
 			logger.Info("Runner Monitor Service stopped")
 		}
 
-		// Graceful shutdown
-		return servers.shutdown(5 * time.Second)
+		// The servers and the canceled sealing worker share the shutdown deadline.
+		deadline := time.Now().Add(5 * time.Second)
+		shutdownCtx, cancel := context.WithDeadline(context.Background(), deadline)
+		defer cancel()
+		err := servers.shutdown(time.Until(deadline))
+		if onPlanOutputSealingWait != nil {
+			onPlanOutputSealingWait()
+		}
+		select {
+		case <-planOutputsSealed:
+		case <-shutdownCtx.Done():
+			logger.Warn("Sealing the plan output of earlier runs did not stop in time")
+		}
+		return err
 	})
 	if drainErr != nil {
 		logger.Fatalf("Server forced to shutdown: %v", drainErr)
@@ -705,6 +735,8 @@ func main() {
 		}
 	}
 
+	logger.Info("Closing the API database pool")
+	closePool(db)
 	logger.Info("Server exited")
 }
 
