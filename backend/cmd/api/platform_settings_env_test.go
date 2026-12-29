@@ -30,3 +30,18 @@ func TestPlatformAdminConfigFromEnv(t *testing.T) {
 		t.Fatalf("an unknown value must fail naming the variable, got %v", err)
 	}
 }
+
+// AC-10: a value of STACKWEAVER_WELCOME_VARIANT that names no presentation stops the API at startup
+// with an error naming the variable.
+func TestWelcomeVariantFromEnv(t *testing.T) {
+	t.Setenv("STACKWEAVER_WELCOME_VARIANT", "combined")
+	if cfg, err := platformAdminConfigFromEnv(); err != nil || cfg.WelcomeVariant != "combined" {
+		t.Fatalf("combined: %+v, %v", cfg, err)
+	}
+
+	t.Setenv("STACKWEAVER_WELCOME_VARIANT", "carousel")
+	_, err := platformAdminConfigFromEnv()
+	if err == nil || !strings.Contains(err.Error(), "STACKWEAVER_WELCOME_VARIANT") {
+		t.Fatalf("an unknown value must fail naming the variable, got %v", err)
+	}
+}
