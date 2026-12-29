@@ -31,6 +31,20 @@ func configureStorageCommandTest(t *testing.T, server *httptest.Server) {
 	t.Helper()
 	pg, err := pgx.ParseConfig(os.Getenv("TEST_DATABASE_URL"))
 	require.NoError(t, err)
+	configureStorageCommandDatabase(t, pg)
+	for name, value := range map[string]string{
+		"STORAGE_BACKEND": "s3", "STORAGE_ENDPOINT": strings.TrimPrefix(server.URL, "http://"),
+		"STORAGE_BUCKET": "verify-test", "STORAGE_ACCESS_KEY": "test-key", "STORAGE_SECRET_KEY": "test-secret",
+		"STORAGE_FORCE_PATH_STYLE": "true", "STORAGE_USE_SSL": "false",
+	} {
+		t.Setenv(name, value)
+	}
+}
+
+// configureStorageCommandDatabase points a command at the database, without a file of settings or a
+// storage encryption key.
+func configureStorageCommandDatabase(t *testing.T, pg *pgx.ConnConfig) {
+	t.Helper()
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
 	require.NoError(t, os.WriteFile(configPath, []byte("{}"), 0o600))
 	for name, value := range map[string]string{
@@ -39,9 +53,7 @@ func configureStorageCommandTest(t *testing.T, server *httptest.Server) {
 		"DATABASE_NAME": pg.Database, "DATABASE_USER": pg.User, "DATABASE_PASSWORD": pg.Password,
 		"DATABASE_SSLMODE": "disable", "DATABASE_SCHEMA": "public",
 		"DATABASE_SSLROOTCERT": "", "DATABASE_SSLCERT": "", "DATABASE_SSLKEY": "",
-		"STORAGE_BACKEND": "s3", "STORAGE_ENDPOINT": strings.TrimPrefix(server.URL, "http://"),
-		"STORAGE_BUCKET": "verify-test", "STORAGE_ACCESS_KEY": "test-key", "STORAGE_SECRET_KEY": "test-secret",
-		"STORAGE_FORCE_PATH_STYLE": "true", "STORAGE_USE_SSL": "false", "ENCRYPTION_KEY": "", "DEV_INSECURE_KEY": "",
+		"ENCRYPTION_KEY": "", "DEV_INSECURE_KEY": "",
 	} {
 		t.Setenv(name, value)
 	}

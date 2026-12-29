@@ -441,7 +441,11 @@ func schemaARead(t *testing.T, db *gorm.DB, org *models.Organization, owner *mod
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, _, redisClient := newAPIServer(t.Context(), defaultConfig(), db, nil, rs, routeServices{auth: authService, apiKey: keys, options: []v2routes.Option{v2routes.WithPlatformAdmin(admins)}})
+	bypassStorageStartup(t)
+	srv, _, redisClient, err := newAPIServer(t.Context(), defaultConfig(), db, nil, rs, routeServices{auth: authService, apiKey: keys, options: []v2routes.Option{v2routes.WithPlatformAdmin(admins)}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if redisClient != nil {
 		t.Cleanup(func() { _ = redisClient.Close() })
 	}

@@ -25,8 +25,21 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/michielvha/stackweaver/backend/internal/api/tlstest"
+	"github.com/michielvha/stackweaver/backend/internal/services/objectstore"
 	"github.com/michielvha/stackweaver/core/queue"
+	"github.com/michielvha/stackweaver/core/storage"
+	"gorm.io/gorm"
 )
+
+// bypassStorageStartup isolates startup tests that exercise other dependencies.
+func bypassStorageStartup(t *testing.T) {
+	t.Helper()
+	original := openStartupStorage
+	t.Cleanup(func() { openStartupStorage = original })
+	openStartupStorage = func(ctx context.Context, _ *gorm.DB, _ objectstore.Config, _ time.Duration) (storage.Client, error) {
+		return nil, ctx.Err()
+	}
+}
 
 func TestParseStartupWait(t *testing.T) {
 	for _, tc := range []struct {
@@ -271,12 +284,16 @@ func TestRouterChild(t *testing.T) {
 		}
 		return q, failed, err
 	}
-	router, _, client := buildRouter(ctx, nil, nil, rs, routeServices{})
+	bypassStorageStartup(t)
+	router, _, client, err := buildRouter(ctx, nil, nil, rs, routeServices{})
 	if ctx.Err() != nil {
 		// main stops here too: Stopped before serving.
 		fmt.Println("STOPPED")
 		stop()
 		os.Exit(1) //nolint:gocritic // stop already ran; the exit status is what the test reads
+	}
+	if err != nil {
+		t.Fatal(err)
 	}
 	fmt.Printf("WAIT calls=%d windows=%v connected=%v\n", calls, windows, client != nil)
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")

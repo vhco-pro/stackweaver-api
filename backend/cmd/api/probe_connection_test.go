@@ -67,10 +67,6 @@ func TestProbeConnectionIsOnlyTheReadinessHandlers(t *testing.T) {
 	} {
 		t.Setenv(k, v)
 	}
-	// /readyz also waits for object storage, so the server needs one that answers.
-	store := httptest.NewServer(&fakeBucket{objects: map[string][]byte{}})
-	t.Cleanup(store.Close)
-	useStorageAt(t, strings.TrimPrefix(store.URL, "http://"))
 	config, err := loadConfig()
 	if err != nil {
 		t.Fatal(err)
@@ -111,9 +107,13 @@ func TestProbeConnectionIsOnlyTheReadinessHandlers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, _, redisClient := newAPIServer(t.Context(), config, db, handle, rs, routeServices{
+	bypassStorageStartup(t)
+	srv, _, redisClient, err := newAPIServer(t.Context(), config, db, handle, rs, routeServices{
 		auth: authService, apiKey: keys, authProxy: proxy, options: []v2routes.Option{v2routes.WithPlatformAdmin(admins)},
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if redisClient != nil {
 		t.Cleanup(func() { _ = redisClient.Close() })
 	}

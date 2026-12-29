@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -60,6 +61,15 @@ func (p *apiProcess) output() string {
 	return p.out.String()
 }
 
+// anyObjectStore answers every storage request with success, so the API's start check finds what it
+// looks for and no test needs, or touches, the storage of a running stack.
+func anyObjectStore(t *testing.T) string {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	t.Cleanup(server.Close)
+	return strings.TrimPrefix(server.URL, "http://")
+}
+
 // startAPI runs main with env on top of this process's environment and waits until it serves or ends. It
 // returns nil and the output when it ended.
 func startAPI(t *testing.T, env map[string]string) (*apiProcess, string) {
@@ -78,6 +88,8 @@ func startAPI(t *testing.T, env map[string]string) (*apiProcess, string) {
 		"DATABASE_USER": "", envMigrationUser: "", envMigrationPassword: "", "DATABASE_SCHEMA": "",
 		// Keep dependencies on loopback. The version catalogue uses its built-in fallback.
 		"REDIS_HOST": "127.0.0.1", "REDIS_PORT": "1", "ZITADEL_ISSUER": "http://127.0.0.1:1", "ZITADEL_INTERNAL_ADDR": "127.0.0.1:1",
+		"STORAGE_BACKEND": "s3", "STORAGE_ENDPOINT": anyObjectStore(t), "STORAGE_BUCKET": "roles", "STORAGE_ACCESS_KEY": "test",
+		"STORAGE_SECRET_KEY": "test-secret", "STORAGE_FORCE_PATH_STYLE": "true", "STORAGE_USE_SSL": "false",
 		"TERRAFORM_DRIFT_DETECTION_ENABLED": "false", "TOFU_VERSION_INDEX_URL": "http://127.0.0.1:1",
 	}
 	for k, v := range env {

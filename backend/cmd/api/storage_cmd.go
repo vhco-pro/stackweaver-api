@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/michielvha/stackweaver/backend/internal/services/objectstore"
 	"github.com/michielvha/stackweaver/core/crypto"
 	"github.com/michielvha/stackweaver/core/dbconn"
 	"github.com/michielvha/stackweaver/core/envfile"
@@ -156,11 +157,19 @@ func withStorage(command string, stderr io.Writer, requireKey bool,
 	}
 	defer func() { _ = pool.Close() }()
 
-	storageConfig := storage.ConfigFromEnv()
+	// An operator examines damaged storage with these commands: they never create a bucket, and they
+	// open storage that holds none of the expected objects.
+	storageConfig := objectstore.ConfigFromEnv()
 	storageConfig.S3.RequireExistingBucket = true
-	store, err := storage.NewClient(ctx, storageConfig)
+	attempt, cancel := context.WithTimeout(ctx, storageAttemptTimeout)
+	defer cancel()
+	store, err := connectStorage(attempt, storageConfig, new(storage.Client))
+	if ctx.Err() != nil {
+		_, _ = fmt.Fprintln(stderr, command+": stopped before opening storage")
+		return 2
+	}
 	if err != nil {
-		_, _ = fmt.Fprintln(stderr, command+": opening the existing bucket failed")
+		_, _ = fmt.Fprintln(stderr, command+":", err)
 		return 2
 	}
 	return run(ctx, db, store, sealer)

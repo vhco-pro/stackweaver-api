@@ -175,6 +175,12 @@ func startupOrderProblems(files map[string]*ast.File) []string {
 		problems = append(problems, "the package has no buildRouter")
 	} else if _, calls := firstCalls(fn)["routes.SetupRoutes"]; !calls {
 		problems = append(problems, "buildRouter does not call routes.SetupRoutes")
+	} else {
+		calls := firstCalls(fn)
+		open := calls["openStartupStorage"]
+		if calls["waitForRedis"] == 0 || open <= calls["waitForRedis"] || open >= calls["routes.SetupRoutes"] {
+			problems = append(problems, "buildRouter must open storage after the Redis wait and before registering routes")
+		}
 	}
 	return problems
 }
@@ -191,7 +197,7 @@ func TestStartupOrderGuardCatchesVariants(t *testing.T) {
 	srcs := packageSources(t)
 	early := mutated(t, srcs, "main.go",
 		"	// Migrate the database under the global migration lock",
-		"	_, _, _ = newAPIServer(ctx, config, db, nil, redisStartup, routeServices{})\n	// Migrate the database under the global migration lock")
+		"	_, _, _, _ = newAPIServer(ctx, config, db, nil, redisStartup, routeServices{})\n	// Migrate the database under the global migration lock")
 	if len(startupOrderProblems(parseSources(t, early))) == 0 {
 		t.Error("the guard passed a main that calls newAPIServer before " + migrateStep)
 	}
@@ -200,6 +206,10 @@ func TestStartupOrderGuardCatchesVariants(t *testing.T) {
 		"func otherRouter() { routes.SetupRoutes(nil, nil, nil, queue.Prepared{}, nil, nil, nil, nil, nil, nil, nil) }\n\n// waitForRedis is the startup wait")
 	if len(startupOrderProblems(parseSources(t, second))) == 0 {
 		t.Error("the guard passed a second caller of routes.SetupRoutes")
+	}
+	noStorage := mutated(t, srcs, "redis_startup.go", "openStartupStorage(ctx,", "skipStartupStorage(ctx,")
+	if len(startupOrderProblems(parseSources(t, noStorage))) == 0 {
+		t.Error("the guard passed a buildRouter that skips the storage startup check")
 	}
 }
 
