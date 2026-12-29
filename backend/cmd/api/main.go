@@ -35,6 +35,7 @@ import (
 	"github.com/michielvha/stackweaver/backend/internal/services/terraform"
 	"github.com/michielvha/stackweaver/backend/internal/services/totp"
 	"github.com/michielvha/stackweaver/backend/internal/services/usage"
+	"github.com/michielvha/stackweaver/backend/internal/services/vcspoll"
 	"github.com/michielvha/stackweaver/core/crypto"
 	"github.com/michielvha/stackweaver/core/envfile"
 	"github.com/michielvha/stackweaver/core/models"
@@ -78,6 +79,11 @@ func main() {
 		os.Exit(runMigrate(os.Args[2:], os.Stderr))
 	}
 
+	if len(os.Args) > 1 && os.Args[1] == "storage" {
+		logger.InitWithOptions(logger.Options{Output: os.Stderr})
+		os.Exit(runStorage(os.Args[2:], os.Stdout, os.Stderr))
+	}
+
 	// Before anything reads the environment: load the env file a Docker Compose install names,
 	// so values zitadel-init generated after this container was created are in place. The
 	// logger is not initialised yet, so a failure goes to stderr.
@@ -89,6 +95,11 @@ func main() {
 	// Initialize logger first (reads LOG_LEVEL from environment)
 	logLevel := os.Getenv("LOG_LEVEL")
 	logger.Init(logLevel)
+	pollSettings, err := vcspoll.SettingsFrom(os.LookupEnv)
+	if err != nil {
+		logger.Fatalf("Configuring VCS polling: %v", err)
+	}
+	logger.Infof("STACKWEAVER_VCS_POLLING enabled=%t", pollSettings.Enabled)
 	if _, err := gitremote.PrivateHostsFromEnv(); err != nil {
 		logger.Fatalf("Configuring Generic Git: %v", err)
 	}
@@ -129,6 +140,16 @@ func main() {
 	redisStartup, err := loadRedisStartup()
 	if err != nil {
 		logger.Fatalf("Reading the Redis configuration: %v", err)
+	}
+
+	// A bad identity check interval stops the API before anything is contacted (#1128, D3).
+	identityInterval, err := identityCheckIntervalFromEnv(os.Getenv)
+	if err != nil {
+		logger.Fatalf("Invalid identity check settings: %v", err)
+	}
+	identityMaxStaleness, err := identityMaxStalenessFromEnv(os.Getenv, identityInterval)
+	if err != nil {
+		logger.Fatalf("Invalid identity check settings: %v", err)
 	}
 
 	// Initialize GitHub App Manager (loaded once at startup - like Terraform Enterprise). A
@@ -323,6 +344,13 @@ func main() {
 
 	// Set API key service in auth service for authentication
 	authService.SetAPIKeyService(apiKeyService)
+	// Personal tokens follow the identity sweep's verdicts; stored states are enforced even when no
+	// sweep runs (#1128, D3, D4). Without a sweep nothing asks Zitadel, so its silence has no limit.
+	enforcedStaleness := identityMaxStaleness
+	if loginServicePAT == "" {
+		enforcedStaleness = 0
+	}
+	authService.SetIdentityStore(repository.NewUserIdentityRepository(db), enforcedStaleness)
 	authService.SetBrowserSessions(browserSessions)
 
 	// Initialize TeamSync service for automatic SSO team assignment
@@ -426,6 +454,7 @@ func main() {
 	}
 
 	var authProxy *handlers.AuthProxy
+	var identitySweep *auth.IdentitySweep
 	if loginServicePAT != "" {
 		zitadelInternalURL := "http://" + zitadelInternalAddr
 		// F-sec-5/6 lockout - env-overridable so prod / staging / dev
@@ -531,8 +560,15 @@ func main() {
 		browserSessions.SetZitadel(authProxy)
 		// Team sync at sign-in reads the user's login providers through it as well.
 		authService.SetZitadelCaller(authProxy)
+		// Personal tokens follow their owner's Zitadel state, read through the same connection with
+		// the login service account; every transition is audited in its recording (#1128, D3, D6).
+		_, identityLine := identityStartup(true, identityInterval, identityMaxStaleness)
+		logger.Info(identityLine)
+		identitySweep = auth.NewIdentitySweep(repository.NewUserIdentityRepository(db), authProxy, svcaudit.New(db), identityInterval, identityMaxStaleness)
 	} else {
 		logger.Warn("Auth Proxy not initialized - ZITADEL_LOGIN_SERVICE_USER_TOKEN not set")
+		_, identityLine := identityStartup(false, identityInterval, identityMaxStaleness)
+		logger.Warn(identityLine)
 	}
 
 	publicationCapacity, err := statePublicationCapacity(os.Getenv("STACKWEAVER_STATE_PUBLICATION_QUALIFICATION"), config.Server.ReadTimeout, config.Server.WriteTimeout)
@@ -546,6 +582,7 @@ func main() {
 	}
 	routeOptions := []v2routes.Option{
 		v2routes.WithRegistryPublishLimiter(handlers.NewRegistryPublishLimiter()),
+		v2routes.WithVCSPollingEnabled(pollSettings.Enabled),
 		v2routes.WithPlatformAdmin(platformAdmin), v2routes.WithStateDisposal(ctx), v2routes.WithStatePublicationCapacity(publicationCapacity),
 	}
 	if authorities != nil {
@@ -610,6 +647,13 @@ func main() {
 	if err != nil {
 		logger.Fatalf("Server failed to start: %v", err)
 	}
+	// The identity sweep runs on every replica; only the holder of its lease sweeps.
+	var stopIdentity func()
+	if identitySweep != nil {
+		identitySweep.Start(ctx)
+		stopIdentity = identitySweep.Stop
+	}
+
 	servers.serve(func(err error) { logger.Fatalf("Server failed to start: %v", err) })
 
 	// Wait for interrupt signal
@@ -618,28 +662,33 @@ func main() {
 
 	logger.Info("Shutting down server...")
 
-	stopSweeper()
-	<-sweeperDone
-	<-usageDone
+	// The identity sweep stops concurrently with the other services and the HTTP drain, and the
+	// process does not exit before its Stop returns, even when the drain fails (#1128, D3).
+	drainErr := shutdownWithIdentity(stopIdentity, func() error {
+		stopSweeper()
+		<-sweeperDone
+		<-usageDone
 
-	schedulerService.Stop()
-	logger.Info("Ansible scheduler stopped")
+		schedulerService.Stop()
+		logger.Info("Ansible scheduler stopped")
 
-	// Stop drift detection service if running
-	if driftDetectionService != nil {
-		driftDetectionService.Stop()
-		logger.Info("Terraform Drift Detection Service stopped")
-	}
+		// Stop drift detection service if running
+		if driftDetectionService != nil {
+			driftDetectionService.Stop()
+			logger.Info("Terraform Drift Detection Service stopped")
+		}
 
-	// Stop runner monitor service if running
-	if runnerMonitorService != nil {
-		runnerMonitorService.Stop()
-		logger.Info("Runner Monitor Service stopped")
-	}
+		// Stop runner monitor service if running
+		if runnerMonitorService != nil {
+			runnerMonitorService.Stop()
+			logger.Info("Runner Monitor Service stopped")
+		}
 
-	// Graceful shutdown
-	if err := servers.shutdown(5 * time.Second); err != nil {
-		logger.Fatalf("Server forced to shutdown: %v", err)
+		// Graceful shutdown
+		return servers.shutdown(5 * time.Second)
+	})
+	if drainErr != nil {
+		logger.Fatalf("Server forced to shutdown: %v", drainErr)
 	}
 
 	closeMetrics(apiMetrics)
