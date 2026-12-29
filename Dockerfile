@@ -21,6 +21,7 @@ FROM gcr.io/distroless/static:nonroot@sha256:e2e927ec666bae08560abb3c55d0659ecea
 
 COPY --from=builder /build/stackweaver-api /stackweaver-api
 COPY licenses/stackweaver-distribution.LICENSE /usr/share/licenses/stackweaver/LICENSE
+COPY LICENSE NOTICE /usr/share/licenses/stackweaver/source/
 # No config.yaml is baked in. The API reads CONFIG_PATH, falls back to config/config.yaml, and
 # runs on environment variables alone when neither resolves - which is how both the Helm chart
 # and the Docker Compose bundle deploy it. Shipping the file made a config nothing loads part of
