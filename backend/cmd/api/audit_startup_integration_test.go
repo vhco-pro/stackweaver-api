@@ -174,16 +174,33 @@ func TestAuditAPIStartup(t *testing.T) {
 		if err := audittest.SeedLegacy(f, name, "public", audittest.LegacyShape{}); err != nil {
 			t.Fatal(err)
 		}
+		// 5.141.2, the release before the audit trail in 5.142.0, published schema version 2.
+		const previousVersion = 2
+		if err := f.Exec(name, audittest.App, `CREATE TABLE public.schema_version (
+			id smallint PRIMARY KEY CHECK (id = 1),
+			version integer NOT NULL DEFAULT 0,
+			in_progress_version integer NOT NULL DEFAULT 0,
+			migrated_at timestamptz)`); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Exec(name, audittest.App, `INSERT INTO public.schema_version
+			(id, version, in_progress_version, migrated_at) VALUES (1, ?, ?, now())`, previousVersion, previousVersion); err != nil {
+			t.Fatal(err)
+		}
 		dsn, _ := f.DSN(name, audittest.App)
 		db, err := f.Open(name, audittest.App)
 		if err != nil {
 			t.Fatal(err)
 		}
 		before := catalogSnapshot(t, db)
-		if out, err := runAPISubprocess(t, "migrate-refused", "AUDIT_TEST_DSN="+dsn, "AUDIT_TEST_WANT=api.migrationJob.enabled=false"); err != nil || !strings.Contains(out, "--- PASS") {
+		if out, err := runAPISubprocess(t, "migrate-refused-versioned", "AUDIT_TEST_DSN="+dsn, "AUDIT_TEST_WANT=api.migrationJob.enabled=false"); err != nil || !strings.Contains(out, "--- PASS") {
 			t.Fatalf("the migrate run on the table from before the trail: %v\n%s", err, out)
 		}
-		// Nothing is recorded either, so the previous release's API and orchestrator can still start.
+		published, inProgress, err := schema.RecordedVersion(t.Context(), db)
+		if err != nil || published != previousVersion || inProgress != previousVersion {
+			t.Fatalf("versions after refusal: published %d, in progress %d, error %v, want %d/%d",
+				published, inProgress, err, previousVersion, previousVersion)
+		}
 		if after := catalogSnapshot(t, db); after != before {
 			t.Fatalf("the refused migrate run changed the database:\nbefore %s\nafter  %s", before, after)
 		}
@@ -328,11 +345,15 @@ func runAPIStartupCase(t *testing.T, c string) {
 		if code := runMigrate(nil, &stderr); code != 0 {
 			t.Fatalf("stackweaver-api migrate exited %d: %s", code, stderr.String())
 		}
-	case "migrate-refused":
+	case "migrate-refused", "migrate-refused-versioned":
 		setDatabaseEnv(t, dsn)
 		want := os.Getenv("AUDIT_TEST_WANT")
 		var stderr strings.Builder
-		if code := runMigrate(nil, &stderr); code != 1 || !strings.Contains(stderr.String(), want) {
+		var args []string
+		if c == "migrate-refused-versioned" {
+			args = []string{"--skip-unversioned"}
+		}
+		if code := runMigrate(args, &stderr); code != 1 || !strings.Contains(stderr.String(), want) {
 			t.Fatalf("stackweaver-api migrate exited %d, want 1 naming %q: %s", code, want, stderr.String())
 		}
 	case "migrate-public":

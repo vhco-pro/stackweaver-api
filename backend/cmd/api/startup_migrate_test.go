@@ -80,7 +80,7 @@ func funcDecl(files map[string]*ast.File, name string) *ast.FuncDecl {
 }
 
 // migrateStep is the startup call every later step waits for.
-const migrateStep = "schema.Migrate"
+const migrateStep = "migrateDatabase"
 
 // firstCalls maps each pkg.Func and bare Func that fn calls to the position of its first call.
 func firstCalls(fn *ast.FuncDecl) map[string]token.Pos {
@@ -107,10 +107,11 @@ func firstCalls(fn *ast.FuncDecl) map[string]token.Pos {
 	return first
 }
 
-// startupOrderProblems checks that main migrates before it builds the runner monitor or calls
-// newAPIServer, the API's router and server assembly (audit feature 1a), that a migration failure
-// stops startup, that newAPIServer builds the router through buildRouter, and that buildRouter is the
-// only function in the package that calls routes.SetupRoutes.
+// startupOrderProblems checks that main migrates before it probes the audit trail, seals plan
+// outputs, builds the runner monitor or calls newAPIServer, the API's router and server assembly (audit feature 1a), that a migration failure
+// stops startup, that migrateDatabase calls schema.Migrate, that newAPIServer builds the router
+// through buildRouter, and that buildRouter is the only function in the package that calls
+// routes.SetupRoutes.
 func startupOrderProblems(files map[string]*ast.File) []string {
 	var problems []string
 	mainFn := funcDecl(files, "main")
@@ -122,7 +123,7 @@ func startupOrderProblems(files map[string]*ast.File) []string {
 	if !ok {
 		return []string{"main does not call " + migrateStep}
 	}
-	for _, after := range []string{"runner.NewMonitorService", "newAPIServer"} {
+	for _, after := range []string{"probeAuditAccess", "startPlanOutputSealing", "runner.NewMonitorService", "newAPIServer"} {
 		if pos, ok := first[after]; !ok || pos < step {
 			problems = append(problems, after+" runs before "+migrateStep+", or is missing")
 		}
@@ -159,6 +160,11 @@ func startupOrderProblems(files map[string]*ast.File) []string {
 				problems = append(problems, fn.Name.Name+" calls routes.SetupRoutes; only buildRouter may")
 			}
 		}
+	}
+	if fn := funcDecl(files, migrateStep); fn == nil {
+		problems = append(problems, "the package has no "+migrateStep)
+	} else if _, calls := firstCalls(fn)["schema.Migrate"]; !calls {
+		problems = append(problems, migrateStep+" does not call schema.Migrate")
 	}
 	if fn := funcDecl(files, "newAPIServer"); fn == nil {
 		problems = append(problems, "the package has no newAPIServer")

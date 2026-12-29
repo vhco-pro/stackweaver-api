@@ -18,6 +18,9 @@ import (
 // ZITADEL_EXTERNAL_HOST).
 var zitadelInitConfiguration = []string{"ZITADEL_ISSUER", "ZITADEL_EXTERNAL_HOST", "ZITADEL_TLS_MODE"}
 
+// These keys may still be read from an existing env file for the retired webhook receivers.
+var legacyWebhookKeys = []string{"ZITADEL_WEBHOOK_IDP_SYNC_KEY", "ZITADEL_WEBHOOK_COMPLEMENT_TOKEN_KEY"}
+
 // Every value zitadel-init generates into a Compose install's .env is either one the API takes from
 // the file when it starts (envfile.Generated) or configuration it deliberately leaves to Compose,
 // so a key zitadel-init starts writing has to be placed in one or the other.
@@ -66,7 +69,7 @@ func TestEnvFileGeneratedNamesMatchZitadelInit(t *testing.T) {
 		}
 	}
 	for _, name := range generated {
-		if !slices.Contains(written, name) {
+		if !slices.Contains(written, name) && !slices.Contains(legacyWebhookKeys, name) {
 			t.Errorf("envfile.Generated names %s, which zitadel-init does not write", name)
 		}
 	}
