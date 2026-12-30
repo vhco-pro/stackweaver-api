@@ -65,6 +65,14 @@ func runStorageRecover(args []string, stdout, stderr io.Writer) int {
 	}
 
 	return withStorage(recoverCommand, stderr, true, func(ctx context.Context, db *gorm.DB, store storage.Client, key *crypto.CryptoService) int {
+		if opts.apply {
+			// The recovery seals what it writes, so it holds the recorded active key like a server does.
+			release, err := holdEncryptionKeys(ctx, db, key, "storage recover-state")
+			if err != nil {
+				return recoveryExit(fmt.Errorf("%w: %w", storageverify.ErrRecoveryRefused, err), stderr)
+			}
+			defer release()
+		}
 		return runStorageRecovery(ctx, db, store, key, opts, stdout, stderr)
 	})
 }

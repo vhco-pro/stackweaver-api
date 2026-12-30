@@ -203,7 +203,7 @@ func TestStartupOrderGuardCatchesVariants(t *testing.T) {
 	}
 	second := mutated(t, srcs, "redis_startup.go",
 		"// waitForRedis is the startup wait",
-		"func otherRouter() { routes.SetupRoutes(nil, nil, nil, queue.Prepared{}, nil, nil, nil, nil, nil, nil, nil) }\n\n// waitForRedis is the startup wait")
+		"func otherRouter() { routes.SetupRoutes(nil, nil, nil, queue.Prepared{}, nil, nil, nil, nil, nil, nil, nil, nil) }\n\n// waitForRedis is the startup wait")
 	if len(startupOrderProblems(parseSources(t, second))) == 0 {
 		t.Error("the guard passed a second caller of routes.SetupRoutes")
 	}

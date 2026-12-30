@@ -21,6 +21,7 @@ import (
 	"github.com/michielvha/stackweaver/backend/internal/services/profile"
 	"github.com/michielvha/stackweaver/backend/internal/services/sessions"
 	"github.com/michielvha/stackweaver/backend/internal/services/totp"
+	"github.com/michielvha/stackweaver/core/crypto"
 	"github.com/michielvha/stackweaver/core/queue"
 	"github.com/michielvha/stackweaver/core/services/vcs"
 	"gorm.io/gorm"
@@ -76,6 +77,7 @@ type routeServices struct {
 	apiKey           *apikey.Service
 	githubAppManager *vcs.GitHubAppManager
 	authProxy        *handlers.AuthProxy
+	signingKeys      crypto.SigningKeys
 	options          []v2routes.Option
 	// metrics counts the server's requests and the claims that reports end; nil while metrics are off.
 	metrics *metrics.Metrics
@@ -111,6 +113,6 @@ func buildRouter(ctx context.Context, database *gorm.DB, probe health.Pinger, rs
 	// SetupRoutes takes no context: its handlers run on request contexts, and ctx reaches the
 	// startup Redis attempts through WithStartupContext.
 	router, ansibleServices := routes.SetupRoutes(database, probe, client, rs.prepared, //nolint:contextcheck // see above
-		svc.auth, svc.totp, svc.profile, svc.sessions, svc.apiKey, svc.githubAppManager, svc.authProxy, opts...)
+		svc.auth, svc.totp, svc.profile, svc.sessions, svc.apiKey, svc.githubAppManager, svc.authProxy, svc.signingKeys, opts...)
 	return router, ansibleServices, client, nil
 }
