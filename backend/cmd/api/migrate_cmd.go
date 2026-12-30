@@ -14,7 +14,6 @@ import (
 
 	"github.com/michielvha/logger"
 	"github.com/michielvha/stackweaver/backend/internal/services/schema"
-	"github.com/michielvha/stackweaver/core/crypto"
 	"github.com/michielvha/stackweaver/core/envfile"
 	"github.com/michielvha/stackweaver/core/models"
 	"github.com/michielvha/stackweaver/core/repository"
@@ -93,14 +92,18 @@ func migrateCommand(skipUnversioned bool) error {
 			return err
 		}
 	}
-	planSealer, err := crypto.NewCryptoService(encryptionkey.Resolve(os.Getenv("ENCRYPTION_KEY")))
+	keys, err := encryptionkey.Build(os.Getenv)
 	if err != nil {
-		return fmt.Errorf("setting up encryption at rest of plan output: %w", err)
+		return err
 	}
-	models.SetPlanOutputSealer(planSealer)
+	for _, notice := range keys.Notices {
+		logger.Warnf("%s", notice)
+	}
+	// Saved Ansible configurations are checked against the key while the migration runs.
+	models.SetPlanOutputSealer(keys.Keyring)
 	// The command may run while the previous release's API still serves (the chart's migration Job
 	// does), so it leaves the audit table's one-time rename to the API's own start.
-	return migrateDatabase(ctx, db, config.Database, login, schema.Options{SkipUnversioned: skipUnversioned, RefuseAuditLegacyRename: true, StateCrypto: stateCryptoFromEnv()})
+	return migrateDatabase(ctx, db, config.Database, login, schema.Options{SkipUnversioned: skipUnversioned, RefuseAuditLegacyRename: true, StateCrypto: keys.Keyring, OpenObjectStore: openExistingObjectStore})
 }
 
 // refuseMissingMigrationLogin refuses a database whose audit trail belongs to another login than the one db
@@ -118,36 +121,6 @@ func refuseMissingMigrationLogin(ctx context.Context, db *gorm.DB) error {
 			is.Owner, is.Login, envMigrationUser, envMigrationPassword)
 	}
 	return nil
-}
-
-// stateCryptoFromEnv encrypts sensitive outputs while legacy state history is materialized, under
-// ENCRYPTION_KEY; without a usable key they stay in plaintext, as before.
-func stateCryptoFromEnv() *crypto.CryptoService {
-	key := encryptionkey.Resolve(os.Getenv("ENCRYPTION_KEY"))
-	if len(key) == 0 {
-		return nil
-	}
-	svc, err := crypto.NewCryptoService(key)
-	if err != nil {
-		return nil
-	}
-	return svc
-}
-
-// ansibleCryptoFromEnv is the crypto service of the Ansible engine's stored values, with the key
-// every reader of them resolves (encryptionkey.AnsibleKey), or nil without a usable key. The API's
-// own start seals stored notification channel configurations with it; the migrate command, which
-// may run while the previous release's API still serves, does not.
-func ansibleCryptoFromEnv() *crypto.CryptoService {
-	key := encryptionkey.Resolve(encryptionkey.AnsibleKey(os.Getenv))
-	if len(key) == 0 {
-		return nil
-	}
-	svc, err := crypto.NewCryptoService(key)
-	if err != nil {
-		return nil
-	}
-	return svc
 }
 
 // checkDeploymentGalaxyServers reports operator-approved HTTP settings without logging credentials.

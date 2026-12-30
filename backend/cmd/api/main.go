@@ -36,7 +36,6 @@ import (
 	"github.com/michielvha/stackweaver/backend/internal/services/totp"
 	"github.com/michielvha/stackweaver/backend/internal/services/usage"
 	"github.com/michielvha/stackweaver/backend/internal/services/vcspoll"
-	"github.com/michielvha/stackweaver/core/crypto"
 	"github.com/michielvha/stackweaver/core/envfile"
 	"github.com/michielvha/stackweaver/core/models"
 	"github.com/michielvha/stackweaver/core/queue"
@@ -77,6 +76,9 @@ func main() {
 	// `stackweaver-api migrate` migrates the database and exits, for the chart's pre-upgrade Job (#1119).
 	if len(os.Args) > 1 && os.Args[1] == "migrate" {
 		os.Exit(runMigrate(os.Args[2:], os.Stderr))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "keys" {
+		os.Exit(runKeys(os.Args[2:], os.Stdout, os.Stderr))
 	}
 
 	if len(os.Args) > 1 && os.Args[1] == "storage" {
@@ -193,19 +195,26 @@ func main() {
 	}); err != nil {
 		logger.Fatalf("startup: %v", err)
 	}
-	// The plan JSON runs store is sealed at rest under ENCRYPTION_KEY (#933, D2, AC73); every
-	// process that reads or writes runs sets the same sealer before it touches one.
-	planSealer, err := crypto.NewCryptoService(encryptionkey.Resolve(os.Getenv("ENCRYPTION_KEY")))
-	if err != nil {
-		logger.Fatalf("Setting up encryption at rest of plan output: %v", err)
-	}
-	models.SetPlanOutputSealer(planSealer)
+	keyring := encryptionkey.Process()
+	// Run and Ansible configuration data is sealed at rest under the keyring, which the migration's
+	// key check turns to the recorded active key before any step writes.
+	models.SetPlanOutputSealer(keyring)
 
 	// Migrate the database under the global migration lock (#1119). A failure, a database a newer
 	// release migrated, or a stop signal ends the start here, before anything serves.
 	logger.Info("Running database migrations...")
-	if err := migrateDatabase(ctx, db, config.Database, migrationLogin, schema.Options{StateCrypto: stateCryptoFromEnv(), NotificationCrypto: ansibleCryptoFromEnv()}); err != nil {
+	if err := migrateDatabase(ctx, db, config.Database, migrationLogin, schema.Options{StateCrypto: keyring, NotificationCrypto: keyring, OpenObjectStore: openExistingObjectStore}); err != nil {
 		logger.Fatalf("Migrating the database: %v", err)
+	}
+	keyLease := repository.NewEncryptionKeyLease(db, keyring, "api")
+	if err := keyLease.Renew(ctx); err != nil {
+		logger.Fatalf("Starting the encryption key heartbeat: %v", err)
+	}
+	go keyLease.Run(ctx, logger.Warnf)
+	signingKeys := repository.EncryptionSigningKeys(db, keyring)
+	storedDecoySecret, err := watchDecoySecret(ctx, db, keyring)
+	if err != nil {
+		logger.Fatalf("Setting up the login pages: %v", err)
 	}
 
 	if onMigrated != nil {
@@ -220,7 +229,7 @@ func main() {
 
 	// Older notification rows remain readable while their destinations are sealed.
 	go func() {
-		if err := repository.NewNotificationConfigurationRepository(db).SealURLs(ctx, planSealer); err != nil && ctx.Err() == nil {
+		if err := repository.NewNotificationConfigurationRepository(db).SealURLs(ctx, keyring); err != nil && ctx.Err() == nil {
 			logger.Warnf("Sealing stored notification destinations: %v", err)
 		}
 	}()
@@ -508,8 +517,8 @@ func main() {
 
 		// Round 25 Wave 6 (item 6 / Round 22 OOS): parse the optional
 		// shared decoy secret. Base64-encoded ≥32 bytes. Empty / unset →
-		// NewAuthProxy derives its cookie and decoy-id keys from
-		// ENCRYPTION_KEY, which every replica shares. Misconfiguration
+		// the decoy ids follow the installation's stored secret, which
+		// every replica shares. Misconfiguration
 		// (set but invalid encoding / too short) is fatal in production
 		// so the operator notices.
 		var decoySecret []byte
@@ -521,13 +530,13 @@ func main() {
 					logger.Errorf("startup: STACKWEAVER_DECOY_SECRET is not valid base64 (production refuses to start with a bad shared secret): %v", err)
 					os.Exit(1)
 				}
-				logger.Warnf("startup: STACKWEAVER_DECOY_SECRET is not valid base64 - falling back to keys derived from ENCRYPTION_KEY: %v", err)
+				logger.Warnf("startup: STACKWEAVER_DECOY_SECRET is not valid base64 - falling back to the stored secret: %v", err)
 			case len(decoded) < 32:
 				if isProduction {
 					logger.Errorf("startup: STACKWEAVER_DECOY_SECRET decodes to only %d bytes (need ≥32) - production refuses to start", len(decoded))
 					os.Exit(1)
 				}
-				logger.Warnf("startup: STACKWEAVER_DECOY_SECRET decodes to only %d bytes (need ≥32) - falling back to keys derived from ENCRYPTION_KEY", len(decoded))
+				logger.Warnf("startup: STACKWEAVER_DECOY_SECRET decodes to only %d bytes (need ≥32) - falling back to the stored secret", len(decoded))
 			default:
 				decoySecret = decoded
 				logger.Info("auth proxy: STACKWEAVER_DECOY_SECRET configured - decoy ids will be stable across replicas")
@@ -539,6 +548,7 @@ func main() {
 			ZitadelIssuer:             zitadelIssuer,
 			PAT:                       loginServicePAT,
 			EncryptionKey:             encryptionkey.Resolve(os.Getenv("ENCRYPTION_KEY")),
+			SigningKeys:               signingKeys,
 			BFFClientID:               os.Getenv("ZITADEL_BFF_CLIENT_ID"),
 			BFFClientSecret:           os.Getenv("ZITADEL_BFF_CLIENT_SECRET"),
 			LoginTransactions:         browserSessionRepo,
@@ -556,6 +566,7 @@ func main() {
 			TrustedForwardHosts:       trustedForwardHosts,
 			PostLogoutAllowedHosts:    postLogoutHosts,
 			DecoySecret:               decoySecret,
+			StoredDecoySecret:         storedDecoySecret,
 			LoginNameLockoutThreshold: lockoutThreshold,
 			LoginNameLockoutWindow:    lockoutWindow,
 			ServerWriteTimeout:        config.Server.WriteTimeout,
@@ -598,6 +609,7 @@ func main() {
 		logger.Fatalf("Invalid runner recovery authorities: %v", err)
 	}
 	routeOptions := []v2routes.Option{
+		v2routes.WithEncryptionKeyring(keyring),
 		v2routes.WithRegistryPublishLimiter(handlers.NewRegistryPublishLimiter()),
 		v2routes.WithVCSPollingEnabled(pollSettings.Enabled),
 		v2routes.WithPlatformAdmin(platformAdmin), v2routes.WithStateDisposal(ctx), v2routes.WithStatePublicationCapacity(publicationCapacity),
@@ -631,6 +643,7 @@ func main() {
 		apiKey:           apiKeyService,
 		githubAppManager: githubAppManager,
 		authProxy:        authProxy,
+		signingKeys:      signingKeys,
 		options:          routeOptions,
 		metrics:          apiMetrics,
 	})
@@ -640,6 +653,7 @@ func main() {
 		}
 		logger.Fatalf("Opening API storage: %v", err)
 	}
+	srv.Handler = health.WithEncryptionLease(srv.Handler, keyring.CheckLease)
 
 	// One scheduler, the routes' own: run now and the tick share its services. Every replica runs
 	// it; the tick lock lets one at a time do a tick's work.

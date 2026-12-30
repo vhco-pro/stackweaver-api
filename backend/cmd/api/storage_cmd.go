@@ -22,6 +22,7 @@ import (
 	"github.com/michielvha/stackweaver/core/dbconn"
 	"github.com/michielvha/stackweaver/core/envfile"
 	"github.com/michielvha/stackweaver/core/repository"
+	"github.com/michielvha/stackweaver/core/services/encryptionkey"
 	"github.com/michielvha/stackweaver/core/storage"
 	"github.com/michielvha/stackweaver/core/storageverify"
 	"gorm.io/gorm"
@@ -118,11 +119,7 @@ func withStorage(command string, stderr io.Writer, requireKey bool,
 	}
 	var sealer *crypto.CryptoService
 	if requireKey || os.Getenv("ENCRYPTION_KEY") != "" || os.Getenv("DEV_INSECURE_KEY") == "1" {
-		key, err := crypto.DeriveKey(os.Getenv("ENCRYPTION_KEY"))
-		if err != nil && os.Getenv("DEV_INSECURE_KEY") == "1" {
-			key = make([]byte, 32)
-			err = nil
-		}
+		keys, err := encryptionkey.Build(os.Getenv)
 		if err != nil {
 			switch {
 			case command == "storage verify" && requireKey:
@@ -134,11 +131,7 @@ func withStorage(command string, stderr io.Writer, requireKey bool,
 			}
 			return 2
 		}
-		sealer, err = crypto.NewCryptoService(key)
-		if err != nil {
-			_, _ = fmt.Fprintln(stderr, command+": setting up the storage encryption key failed")
-			return 2
-		}
+		sealer = keys.Keyring
 	}
 	config, _, err := loadConfigFile()
 	if err != nil {
@@ -198,4 +191,12 @@ func openStorageDatabase(ctx context.Context, cfg repository.Config, stderr io.W
 		return nil, errors.New("connecting to the database failed")
 	}
 	return db, nil
+}
+
+// openExistingObjectStore opens the configured object store, which must already exist. The first-start
+// key proof and the keys commands read what is stored through it.
+func openExistingObjectStore(ctx context.Context) (storage.Client, error) {
+	cfg := objectstore.ConfigFromEnv()
+	cfg.S3.RequireExistingBucket = true
+	return objectstore.Open(ctx, cfg)
 }

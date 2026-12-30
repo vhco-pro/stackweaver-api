@@ -30,6 +30,7 @@ import (
 	"github.com/michielvha/stackweaver/core/dbtest"
 	"github.com/michielvha/stackweaver/core/models"
 	"github.com/michielvha/stackweaver/core/repository"
+	"github.com/michielvha/stackweaver/core/services/encryptionkey"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -490,5 +491,5 @@ func schemaARead(t *testing.T, db *gorm.DB, org *models.Organization, owner *mod
 // apiMigrate migrates db the way the API's start does: schema.Migrate, whose last step is the audit
 // integrity step.
 func apiMigrate(db *gorm.DB) error {
-	return schema.Migrate(context.Background(), db, schema.Options{StateCrypto: stateCryptoFromEnv()})
+	return schema.Migrate(context.Background(), db, schema.Options{StateCrypto: encryptionkey.Process()})
 }
