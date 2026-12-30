@@ -9,14 +9,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -70,21 +69,17 @@ func anyObjectStore(t *testing.T) string {
 	return strings.TrimPrefix(server.URL, "http://")
 }
 
-// startAPI runs main with env on top of this process's environment and waits until it serves or ends. It
-// returns nil and the output when it ended.
+var apiListenAddress = regexp.MustCompile(`Server starting on (127\.0\.0\.1:[0-9]+)`)
+
+// startAPI runs main with env on top of this process's environment and waits until it serves or ends.
+// It returns nil and the output when the process exits before serving.
 func startAPI(t *testing.T, env map[string]string) (*apiProcess, string) {
 	t.Helper()
-	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-	p := &apiProcess{base: fmt.Sprintf("http://127.0.0.1:%d", port), done: make(chan error, 1)}
+	p := &apiProcess{done: make(chan error, 1)}
 	p.cmd = exec.CommandContext(context.Background(), os.Args[0], "-test.run", "^TestAuditRolesEntryPoint$", "-test.count=1") //nolint:gosec // re-executes this test binary
 	p.cmd.Stdout, p.cmd.Stderr = p, p
 	set := map[string]string{
-		entryPointChild: "1", "SERVER_HOST": "127.0.0.1", "SERVER_PORT": strconv.Itoa(port), "DEV_INSECURE_KEY": "1",
+		entryPointChild: "1", "SERVER_HOST": "127.0.0.1", "SERVER_PORT": "0", "DEV_INSECURE_KEY": "1",
 		"DATABASE_USER": "", envMigrationUser: "", envMigrationPassword: "", "DATABASE_SCHEMA": "",
 		// Keep dependencies on loopback. The version catalogue uses its built-in fallback.
 		"REDIS_HOST": "127.0.0.1", "REDIS_PORT": "1", "ZITADEL_ISSUER": "http://127.0.0.1:1", "ZITADEL_INTERNAL_ADDR": "127.0.0.1:1",
@@ -113,6 +108,14 @@ func startAPI(t *testing.T, env map[string]string) (*apiProcess, string) {
 			}
 			return nil, p.output()
 		default:
+		}
+		// Probe the port bound by this child after startup, including the Redis wait.
+		if p.base == "" {
+			address := apiListenAddress.FindStringSubmatch(p.output())
+			if address == nil {
+				continue
+			}
+			p.base = "http://" + address[1]
 		}
 		if code, _ := p.get("/livez", ""); code == http.StatusOK {
 			return p, ""
@@ -179,7 +182,7 @@ func (p *apiProcess) protection(t *testing.T, db *gorm.DB) string {
 		} `json:"data"`
 	}
 	if err := json.Unmarshal([]byte(body), &doc); code != http.StatusOK || err != nil {
-		t.Fatalf("the protection route answered %d %s (%v)", code, body, err)
+		t.Fatalf("the protection route answered %d %s (%v)\nAPI output:\n%s", code, body, err, p.output())
 	}
 	return doc.Data.Attributes.Mode
 }

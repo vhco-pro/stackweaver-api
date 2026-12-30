@@ -90,13 +90,17 @@ var waitForRedis = queue.WaitFor
 var openStartupStorage = openStorage
 
 // buildRouter waits for Redis on the API's signal context, then checks storage before registering
-// routes. If Redis does not answer, the router omits the Terraform login exchange and the other
-// Redis consumers degrade as usual. Only /readyz gets the probe. The caller owns the returned
-// Redis client, which may be nil.
+// routes. The shared Redis client can reconnect after a startup outage. Only /readyz gets the
+// probe. The caller owns the returned Redis client, which may be nil.
 func buildRouter(ctx context.Context, database *gorm.DB, probe health.Pinger, rs redisStartup, svc routeServices) (*gin.Engine, *v2routes.AnsibleRouteServices, *queue.RedisQueue, error) {
 	client, failed, err := waitForRedis(ctx, rs.prepared, rs.window)
 	if err != nil {
-		logger.Warnf("Redis startup wait: not connected after %d failed attempt(s), terraform login is disabled until the API restarts: %v", failed, err)
+		logger.Warnf("Redis startup wait: not connected after %d failed attempt(s): %v", failed, err)
+		if ctx.Err() == nil {
+			if client, err = rs.prepared.NewClient(); err != nil {
+				logger.Errorf("building the API Redis client: %v", err)
+			}
+		}
 	} else {
 		logger.Infof("Redis startup wait: connected after %d failed attempt(s)", failed)
 	}

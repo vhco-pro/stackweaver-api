@@ -271,12 +271,14 @@ func TestRouterChild(t *testing.T) {
 	defer stop()
 	var calls int
 	var windows []time.Duration
+	var connected bool
 	orig := waitForRedis
 	waitForRedis = func(ctx context.Context, p queue.Prepared, window time.Duration) (*queue.RedisQueue, int, error) {
 		calls++
 		windows = append(windows, window)
 		fmt.Println("STARTUP_WAIT_BEGAN", time.Now().UnixNano())
 		q, failed, err := orig(ctx, p, window)
+		connected = err == nil
 		if err == nil && os.Getenv("API_ROUTER_CHILD_DROP_CLIENT") == "1" {
 			// The broken variant: a successful wait whose client never reaches the routes.
 			_ = q.Close()
@@ -286,6 +288,9 @@ func TestRouterChild(t *testing.T) {
 	}
 	bypassStorageStartup(t)
 	router, _, client, err := buildRouter(ctx, nil, nil, rs, routeServices{})
+	if client != nil {
+		defer func() { _ = client.Close() }()
+	}
 	if ctx.Err() != nil {
 		// main stops here too: Stopped before serving.
 		fmt.Println("STOPPED")
@@ -295,7 +300,7 @@ func TestRouterChild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fmt.Printf("WAIT calls=%d windows=%v connected=%v\n", calls, windows, client != nil)
+	fmt.Printf("WAIT calls=%d windows=%v connected=%v\n", calls, windows, connected)
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		fmt.Println("LISTEN_ERROR", err)
@@ -571,8 +576,7 @@ func TestBuildRouterReportsCertificateRejection(t *testing.T) {
 		vars[k] = v
 	}
 	child := startRouterChild(t, vars)
-	// The summary is logged before the routes are set up; the other consumers' attempts against the
-	// silent server that follow are not this test's concern.
+	// The summary describes the startup check before any routes start using Redis.
 	child.awaitContaining(t, "Redis startup wait", 60*time.Second)
 	var summaries []string
 	for _, line := range strings.Split(child.output(), "\n") {
@@ -702,9 +706,7 @@ func (s *stallingTLSListener) acceptedAfter(at time.Time) int {
 	return n
 }
 
-// TestBuildRouterStopsOnSignal (R-25 F-05): a stop signal while the startup wait, or a later Redis
-// consumer's attempt, waits on a TLS server that never answers ends startup at once, with no Redis
-// dial after the signal. The child runs buildRouter on a signal context, as main does.
+// A stop signal ends the Redis startup wait with no further dial, even if the server never answers.
 func TestBuildRouterStopsOnSignal(t *testing.T) {
 	cases := []struct {
 		name        string
@@ -712,7 +714,7 @@ func TestBuildRouterStopsOnSignal(t *testing.T) {
 		signalAfter int32
 	}{
 		{name: "during_the_startup_wait", wait: "60s", signalAfter: 1},
-		{name: "during_a_later_consumer_attempt", wait: "", signalAfter: 2},
+		{name: "during_the_default_attempt", wait: "", signalAfter: 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -761,5 +763,50 @@ func TestBuildRouterStopsOnSignal(t *testing.T) {
 				t.Errorf("the child did not stop before serving:\n%s", child.output())
 			}
 		})
+	}
+}
+
+// A stalled Redis must not make route registration wait for each consumer in turn.
+func TestRedisConsumersDegradeWithinDeadline(t *testing.T) {
+	s, f := newStallingTLSListener(t)
+	f.env["REDIS_STARTUP_WAIT"] = "100ms"
+	child := startRouterChild(t, f.env)
+	child.await(t, "STARTUP_WAIT_BEGAN", 60*time.Second)
+	got := child.await(t, "WAIT", 2*time.Second)
+	if got != "calls=1 windows=[100ms] connected=false" {
+		t.Errorf("startup wait = %q, want one bounded call against the stalled Redis", got)
+	}
+	// WAIT is printed after router construction. Opening the test listener has its own allowance.
+	child.await(t, "LISTEN", 60*time.Second)
+	if s.count.Load() == 0 {
+		t.Error("Redis did not see a connection attempt")
+	}
+}
+
+func TestBuildRouterRecoversAfterRedisStartupWaitFails(t *testing.T) {
+	ln, _ := refusingListener(t)
+	t.Cleanup(func() { _ = ln.Close() })
+	redisAddr := ln.Addr().String()
+	f := newRedisTLSFixture(t, redisAddr)
+	f.env["API_ROUTER_CHILD_WAIT_GO"] = "1"
+	f.env["REDIS_STARTUP_WAIT"] = "0"
+	child := startRouterChild(t, f.env)
+	child.await(t, "PREPARED", 60*time.Second)
+	f.swapClientFiles(t)
+	child.send(t, "GO")
+	addr := child.await(t, "LISTEN", 60*time.Second)
+	_ = ln.Close()
+	mr := f.startRedisAt(t, redisAddr)
+	if err := exchange(t, addr, mr, "after-startup"); err != nil {
+		t.Fatal(err)
+	}
+	handshakes := f.handshakes()
+	if len(handshakes) == 0 {
+		t.Fatal("Redis did not see a client certificate")
+	}
+	for _, cn := range handshakes {
+		if cn != "prepared-client" {
+			t.Errorf("a handshake presented %q, want the prepared certificate", cn)
+		}
 	}
 }
