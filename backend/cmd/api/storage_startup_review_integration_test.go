@@ -119,7 +119,7 @@ func TestStartupExpectedObjectSample(t *testing.T) {
 		keys, skipped, err := storageverify.NewestExpectedObjects(t.Context(), db, false)
 		require.NoError(t, err)
 		require.Empty(t, keys)
-		require.Len(t, skipped, 15)
+		require.Len(t, skipped, 16)
 		require.Less(t, time.Since(started), storageAttemptTimeout-5*time.Second, "an attempt has time left for storage")
 	})
 }

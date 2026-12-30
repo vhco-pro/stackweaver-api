@@ -82,7 +82,7 @@ func parseKeysCommand(args []string, stderr io.Writer) (keysCommand, bool) {
 		}}
 	case "retire":
 		operands = 1
-		command = keysCommand{record: true, run: func(ctx context.Context, in keysInstallation, stdout io.Writer) error {
+		command = keysCommand{record: true, store: true, run: func(ctx context.Context, in keysInstallation, stdout io.Writer) error {
 			return in.rotation(stdout).Retire(ctx, flags.Arg(0))
 		}}
 	case "forget":

@@ -820,6 +820,13 @@ var storageRowKinds = []storageRowKind{
 		createVerifyRow(t, f.db, row, &row.ID)
 		return row.TarballKey()
 	}},
+	{"preparation source", []string{"preparation-source"}, func(t *testing.T, f storageRows) string {
+		cv := &models.ConfigurationVersion{WorkspaceID: f.workspace.ID, Status: models.ConfigurationVersionStatusFetching}
+		createVerifyRow(t, f.db, cv, &cv.ID)
+		row := &models.Preparation{ConfigurationVersionID: &cv.ID, SourceArchiveKey: models.ConfigurationCaptureKey(cv.ID, uuid.NewString())}
+		createVerifyRow(t, f.db, row, &row.ID)
+		return row.SourceArchiveKey
+	}},
 	{"saved plan", []string{"saved-plan"}, func(t *testing.T, f storageRows) string {
 		return f.plan(t, nil).ObjectKey()
 	}},
