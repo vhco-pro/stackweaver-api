@@ -235,6 +235,7 @@ func TestStorageVerifyExplainsAbsentPhaseLogs(t *testing.T) {
 		Operation: models.RunOperationPlanOnly, StartedAt: &started,
 	}
 	createVerifyRow(t, f.db, run, &run.ID)
+	require.NoError(t, f.store.Put(t.Context(), models.RunLogKey(run.ID, "plan"), nil))
 
 	code, out, errOut := f.run(t, f.store)
 	require.Zero(t, code, "%s\n%s", out, errOut)

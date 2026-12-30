@@ -640,7 +640,7 @@ func main() {
 	}()
 	// Assemble the server after the Redis wait and storage check. The audit verify routes get
 	// the configured pool size and write timeout.
-	srv, ansibleServices, exchangeRedis, err := newAPIServer(ctx, config, db, probe, redisStartup, routeServices{
+	srv, ansibleServices, apiRedis, err := newAPIServer(ctx, config, db, probe, redisStartup, routeServices{
 		auth:             authService,
 		totp:             totpService,
 		profile:          profileService,
@@ -752,11 +752,10 @@ func main() {
 		logger.Warnf("Closing the database connection of /readyz: %v", err)
 	}
 
-	// The terraform login exchange's client outlives every request; close it once the server has
-	// drained.
-	if exchangeRedis != nil {
-		if err := exchangeRedis.Close(); err != nil {
-			logger.Warnf("Closing the terraform login Redis client: %v", err)
+	// Close the shared Redis client after the server drains.
+	if apiRedis != nil {
+		if err := apiRedis.Close(); err != nil {
+			logger.Warnf("Closing the API Redis client: %v", err)
 		}
 	}
 
