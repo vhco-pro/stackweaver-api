@@ -18,7 +18,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -486,6 +485,7 @@ func lateRedis(t *testing.T, extra map[string]string) (string, *miniredis.Minire
 // terraform login exchange through the verified client, which presents the certificate prepared
 // before the files changed, and keeps serving it after Redis drops and comes back.
 func TestBuildRouterLateRedis(t *testing.T) {
+	t.Parallel()
 	addr, mr, f := lateRedis(t, nil)
 	if err := exchange(t, addr, mr, "late"); err != nil {
 		t.Fatalf("exchange after a late Redis: %v", err)
@@ -523,6 +523,7 @@ func TestBuildRouterLateRedis(t *testing.T) {
 // TestBuildRouterLateRedisDetectsDroppedClient is the broken variant: a buildRouter that hands the
 // routes nil after a successful wait loses the exchange, which the check above catches.
 func TestBuildRouterLateRedisDetectsDroppedClient(t *testing.T) {
+	t.Parallel()
 	addr, mr, _ := lateRedis(t, map[string]string{"API_ROUTER_CHILD_DROP_CLIENT": "1"})
 	if err := exchange(t, addr, mr, "dropped"); err == nil {
 		t.Fatal("the exchange check passed with no client handed to the routes")
@@ -533,6 +534,7 @@ func TestBuildRouterLateRedisDetectsDroppedClient(t *testing.T) {
 // is untrusted on the first dial and that then stops answering makes buildRouter log one summary
 // naming the certificate rejection, not a timeout.
 func TestBuildRouterReportsCertificateRejection(t *testing.T) {
+	t.Parallel()
 	untrusted := tlstest.NewCA(t, "untrusted")
 	bad := untrusted.Server(t, "redis.test").TLS
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
@@ -598,6 +600,7 @@ func TestBuildRouterReportsCertificateRejection(t *testing.T) {
 // TestMainRedisStepUnsetIsOneAttempt: with REDIS_STARTUP_WAIT unset, the exchange route's client
 // gets one startup call with a zero window, which is one Redis attempt as before the wait.
 func TestMainRedisStepUnsetIsOneAttempt(t *testing.T) {
+	t.Parallel()
 	ln, _ := refusingListener(t)
 	t.Cleanup(func() { _ = ln.Close() })
 	host, port, _ := net.SplitHostPort(ln.Addr().String())
@@ -612,6 +615,7 @@ func TestMainRedisStepUnsetIsOneAttempt(t *testing.T) {
 // 3 seconds before the window ends is still found, and its exchange is served. An attempt starts at
 // least every 2 seconds, so 3 seconds leaves room for one more.
 func TestBuildRouterLateRedisAtTheEdge(t *testing.T) {
+	t.Parallel()
 	ln, _ := refusingListener(t)
 	addr := ln.Addr().String()
 	f := newRedisTLSFixture(t, addr)
@@ -640,13 +644,13 @@ func TestBuildRouterLateRedisAtTheEdge(t *testing.T) {
 	}
 }
 
-// stallingTLSListener completes each TLS handshake with the fixture's server configuration and then
-// never answers. It reports each accepted connection's time.
+// stallingTLSListener reads the start of each Redis command over TLS and never answers.
+// It records when each connection was accepted.
 type stallingTLSListener struct {
 	ln       net.Listener
 	mu       sync.Mutex
 	accepted []time.Time
-	count    atomic.Int32
+	commands chan struct{}
 }
 
 func newStallingTLSListener(t *testing.T) (*stallingTLSListener, *redisTLSFixture) {
@@ -655,10 +659,12 @@ func newStallingTLSListener(t *testing.T) (*stallingTLSListener, *redisTLSFixtur
 	if err != nil {
 		t.Fatalf("listening: %v", err)
 	}
-	s := &stallingTLSListener{ln: ln}
+	s := &stallingTLSListener{ln: ln, commands: make(chan struct{})}
 	f := newRedisTLSFixture(t, ln.Addr().String())
 	var held []net.Conn
+	acceptDone := make(chan struct{})
 	go func() {
+		defer close(acceptDone)
 		for {
 			c, err := ln.Accept()
 			if err != nil {
@@ -668,12 +674,21 @@ func newStallingTLSListener(t *testing.T) (*stallingTLSListener, *redisTLSFixtur
 			s.accepted = append(s.accepted, time.Now())
 			held = append(held, c)
 			s.mu.Unlock()
-			s.count.Add(1)
-			go func() { _ = tls.Server(c, f.serverCfg).HandshakeContext(context.Background()) }()
+			go func() {
+				var firstByte [1]byte
+				if _, err := io.ReadFull(tls.Server(c, f.serverCfg), firstByte[:]); err != nil {
+					return
+				}
+				select {
+				case s.commands <- struct{}{}:
+				case <-t.Context().Done():
+				}
+			}()
 		}
 	}()
 	t.Cleanup(func() {
 		_ = ln.Close()
+		<-acceptDone
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		for _, c := range held {
@@ -683,14 +698,16 @@ func newStallingTLSListener(t *testing.T) (*stallingTLSListener, *redisTLSFixtur
 	return s, f
 }
 
-func (s *stallingTLSListener) awaitCount(t *testing.T, n int32, d time.Duration) {
+func (s *stallingTLSListener) awaitCommands(t *testing.T, n int, d time.Duration) {
 	t.Helper()
-	deadline := time.Now().Add(d)
-	for s.count.Load() < n {
-		if time.Now().After(deadline) {
-			t.Fatalf("the listener saw %d connection(s) within %s, want %d", s.count.Load(), d, n)
+	deadline := time.NewTimer(d)
+	defer deadline.Stop()
+	for i := range n {
+		select {
+		case <-s.commands:
+		case <-deadline.C:
+			t.Fatalf("the listener received %d Redis command(s) within %s, want %d", i, d, n)
 		}
-		time.Sleep(20 * time.Millisecond)
 	}
 }
 
@@ -708,10 +725,11 @@ func (s *stallingTLSListener) acceptedAfter(at time.Time) int {
 
 // A stop signal ends the Redis startup wait with no further dial, even if the server never answers.
 func TestBuildRouterStopsOnSignal(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name        string
 		wait        string
-		signalAfter int32
+		signalAfter int
 	}{
 		{name: "during_the_startup_wait", wait: "60s", signalAfter: 1},
 		{name: "during_the_default_attempt", wait: "", signalAfter: 1},
@@ -727,9 +745,7 @@ func TestBuildRouterStopsOnSignal(t *testing.T) {
 				vars["REDIS_STARTUP_WAIT"] = tc.wait
 			}
 			child := startRouterChild(t, vars)
-			s.awaitCount(t, tc.signalAfter, 60*time.Second)
-			// Let the attempt reach its stalled read.
-			time.Sleep(300 * time.Millisecond)
+			s.awaitCommands(t, tc.signalAfter, 60*time.Second)
 			signalled := time.Now()
 			if err := child.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 				t.Fatalf("signalling the child: %v", err)
@@ -778,7 +794,7 @@ func TestRedisConsumersDegradeWithinDeadline(t *testing.T) {
 	}
 	// WAIT is printed after router construction. Opening the test listener has its own allowance.
 	child.await(t, "LISTEN", 60*time.Second)
-	if s.count.Load() == 0 {
+	if s.acceptedAfter(time.Time{}) == 0 {
 		t.Error("Redis did not see a connection attempt")
 	}
 }
