@@ -38,6 +38,7 @@ import (
 	"github.com/michielvha/stackweaver/backend/internal/services/vcspoll"
 	"github.com/michielvha/stackweaver/core/envfile"
 	"github.com/michielvha/stackweaver/core/models"
+	"github.com/michielvha/stackweaver/core/preparation"
 	"github.com/michielvha/stackweaver/core/queue"
 	"github.com/michielvha/stackweaver/core/repository"
 	"github.com/michielvha/stackweaver/core/services/encryptionkey"
@@ -127,6 +128,10 @@ func main() {
 	// The largest time limit anyone may set also bounds how long a job token lives (#1618, D4).
 	if _, err := settings.RunTimeoutMax(os.Getenv); err != nil {
 		logger.Fatalf("Invalid time limit settings: %v", err)
+	}
+	// A replaced toolchain image names its digest, which the API cannot find out itself.
+	if _, err := settings.PreparationTable(os.Getenv, preparation.DefaultTable()); err != nil {
+		logger.Fatalf("Invalid preparation image settings: %v", err)
 	}
 	if !fromFile {
 		logger.Info("No config file found, using environment variables only")

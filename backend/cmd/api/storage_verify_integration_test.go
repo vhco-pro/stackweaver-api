@@ -265,6 +265,36 @@ func TestStorageVerifyReferencedArtifacts(t *testing.T) {
 	f.checkMissing(t, fixtures)
 }
 
+// A plan with a read-only lock file reads the captured source beside the prepared archive, so both
+// are checked. A version that waits for its preparation has only the source.
+func TestStorageVerifyPreparationSources(t *testing.T) {
+	f := newVerifyFixture(t)
+	archive := verifyTarball(t)
+	seed := func(status models.RunStatus, version models.ConfigurationVersionStatus) (string, string) {
+		cv := &models.ConfigurationVersion{WorkspaceID: f.workspace.ID, Status: version}
+		createVerifyRow(t, f.db, cv, &cv.ID)
+		if version == models.ConfigurationVersionStatusUploaded {
+			cv.ArchiveKey = models.ConfigurationCaptureKey(cv.ID, uuid.NewString())
+			require.NoError(t, f.db.Model(cv).Update("archive_key", cv.ArchiveKey).Error)
+			f.putSealed(t, cv.ArchiveKey, archive)
+		}
+		run := &models.Run{WorkspaceID: f.workspace.ID, ConfigurationVersionID: &cv.ID, Status: status, Operation: models.RunOperationPlanOnly}
+		createVerifyRow(t, f.db, run, &run.ID)
+		prep := &models.Preparation{ConfigurationVersionID: &cv.ID, SourceArchiveKey: models.ConfigurationCaptureKey(cv.ID, uuid.NewString())}
+		createVerifyRow(t, f.db, prep, &prep.ID)
+		f.putSealed(t, prep.SourceArchiveKey, archive)
+		return prep.ID, prep.SourceArchiveKey
+	}
+	waiting, waitingKey := seed(models.RunStatusPending, models.ConfigurationVersionStatusFetching)
+	planned, plannedKey := seed(models.RunStatusPlanned, models.ConfigurationVersionStatusUploaded)
+	ended, endedKey := seed(models.RunStatusCancelled, models.ConfigurationVersionStatusUploaded)
+	f.checkMissing(t, []verifyMissingCase{
+		{"waiting", "blocked preparation-source", waiting, waitingKey, 1},
+		{"planned", "blocked preparation-source", planned, plannedKey, 1},
+		{"ended", "history preparation-source", ended, endedKey, 0},
+	})
+}
+
 func TestStorageVerifyPinnedPlaybookSnapshot(t *testing.T) {
 	f := newVerifyFixture(t)
 	conn := &models.VCSConnection{OrganizationID: f.org.ID, Provider: models.VCSProviderGitHub}
