@@ -67,6 +67,15 @@ type Config struct {
 	} `yaml:"zitadel"`
 }
 
+func configureStorageQuota(getenv func(string) string) error {
+	quota, err := settings.DeploymentStorageQuota(getenv)
+	if err != nil {
+		return err
+	}
+	repository.SetDeploymentStorageQuota(quota)
+	return nil
+}
+
 func main() {
 	// `stackweaver-api healthcheck` probes a running API's /readyz for Docker Compose. It runs
 	// before the generated env file and the logger, which hold nothing it needs, so an unrelated
@@ -103,8 +112,16 @@ func main() {
 		logger.Fatalf("Configuring VCS polling: %v", err)
 	}
 	logger.Infof("STACKWEAVER_VCS_POLLING enabled=%t", pollSettings.Enabled)
+	if err := configureStorageQuota(os.Getenv); err != nil {
+		logger.Fatalf("Configuring the storage quota: %v", err)
+	}
 	if _, err := gitremote.PrivateHostsFromEnv(); err != nil {
 		logger.Fatalf("Configuring Generic Git: %v", err)
+	}
+	// Validate the organization limit before opening any connections.
+	teamSyncConfig, err := teamsync.ConfigFromEnv()
+	if err != nil {
+		logger.Fatalf("Configuring SSO team sync: %v", err)
 	}
 
 	// One signal context for the whole process (#1119): it bounds the migration, is checked before
@@ -379,9 +396,6 @@ func main() {
 	authService.SetIdentityStore(repository.NewUserIdentityRepository(db), enforcedStaleness)
 	authService.SetBrowserSessions(browserSessions)
 
-	// SSO team sync is applied by the auth proxy at the identity provider check, below.
-	teamSyncConfig := teamsync.ConfigFromEnv()
-
 	// The platform administrator (#132): the deployment's declared list is applied at every
 	// sign-in, and a removal takes effect here, at the restart that loads the new list.
 	platformAdminConfig, err := platformAdminConfigFromEnv()
@@ -619,6 +633,9 @@ func main() {
 		v2routes.WithVCSPollingEnabled(pollSettings.Enabled),
 		v2routes.WithPlatformAdmin(platformAdmin), v2routes.WithStateDisposal(ctx), v2routes.WithStatePublicationCapacity(publicationCapacity),
 		v2routes.WithAuditProtection(migrationLogin.protection()),
+		v2routes.WithStorageMaintenanceDatabase(func() (*gorm.DB, error) {
+			return repository.OpenDatabase(config.Database, connector)
+		}),
 	}
 	if authorities != nil {
 		routeOptions = append(routeOptions, v2routes.WithMutationAdmissionAuthority(authorities.Supervisors()),
