@@ -77,6 +77,44 @@ func configureStorageQuota(getenv func(string) string) error {
 	return nil
 }
 
+// checkServerSettings refuses the settings the server does not start with. The migration command checks
+// them too: once it has migrated the database, the previous release refuses to start as well.
+func checkServerSettings() error {
+	if _, err := vcspoll.SettingsFrom(os.LookupEnv); err != nil {
+		return fmt.Errorf("configuring VCS polling: %w", err)
+	}
+	if err := configureStorageQuota(os.Getenv); err != nil {
+		return fmt.Errorf("configuring the storage quota: %w", err)
+	}
+	if _, err := gitremote.PrivateHostsFromEnv(); err != nil {
+		return fmt.Errorf("configuring Generic Git: %w", err)
+	}
+	if _, err := teamsync.ConfigFromEnv(); err != nil {
+		return fmt.Errorf("configuring SSO team sync: %w", err)
+	}
+	if _, err := middleware.ClientAddressPolicyFromEnv(); err != nil {
+		return fmt.Errorf("checking the client address settings: %w", err)
+	}
+	if _, err := settings.DeploymentProviderLockMode(os.Getenv); err != nil {
+		return fmt.Errorf("checking the provider lock settings: %w", err)
+	}
+	// The largest time limit anyone may set also bounds how long a job token lives (#1618, D4).
+	if _, err := settings.RunTimeoutMax(os.Getenv); err != nil {
+		return fmt.Errorf("checking the time limit settings: %w", err)
+	}
+	if _, _, err := identityCheckSettings(os.Getenv); err != nil {
+		return fmt.Errorf("checking the identity check settings: %w", err)
+	}
+	if _, err := hostedIdentityFromEnv(os.Getenv); err != nil {
+		return err
+	}
+	// A replaced toolchain image names its digest, which the API cannot find out itself.
+	if _, err := settings.PreparationTable(os.Getenv, preparation.DefaultTable()); err != nil {
+		return fmt.Errorf("checking the preparation image settings: %w", err)
+	}
+	return nil
+}
+
 func main() {
 	// `stackweaver-api healthcheck` probes a running API's /readyz for Docker Compose. It runs
 	// before the generated env file and the logger, which hold nothing it needs, so an unrelated
@@ -113,13 +151,10 @@ func main() {
 		logger.Fatalf("Configuring VCS polling: %v", err)
 	}
 	logger.Infof("STACKWEAVER_VCS_POLLING enabled=%t", pollSettings.Enabled)
-	if err := configureStorageQuota(os.Getenv); err != nil {
-		logger.Fatalf("Configuring the storage quota: %v", err)
+	// Validate these settings before opening any connections.
+	if err := checkServerSettings(); err != nil {
+		logger.Fatalf("startup: %v", err)
 	}
-	if _, err := gitremote.PrivateHostsFromEnv(); err != nil {
-		logger.Fatalf("Configuring Generic Git: %v", err)
-	}
-	// Validate the organization limit before opening any connections.
 	teamSyncConfig, err := teamsync.ConfigFromEnv()
 	if err != nil {
 		logger.Fatalf("Configuring SSO team sync: %v", err)
@@ -136,20 +171,6 @@ func main() {
 	config, fromFile, err := loadConfigFile()
 	if err != nil {
 		logger.Fatalf("Loading configuration: %v", err)
-	}
-	if _, err := middleware.ClientAddressPolicyFromEnv(); err != nil {
-		logger.Fatalf("Invalid client address settings: %v", err)
-	}
-	if _, err := settings.DeploymentProviderLockMode(os.Getenv); err != nil {
-		logger.Fatalf("Invalid provider lock settings: %v", err)
-	}
-	// The largest time limit anyone may set also bounds how long a job token lives (#1618, D4).
-	if _, err := settings.RunTimeoutMax(os.Getenv); err != nil {
-		logger.Fatalf("Invalid time limit settings: %v", err)
-	}
-	// A replaced toolchain image names its digest, which the API cannot find out itself.
-	if _, err := settings.PreparationTable(os.Getenv, preparation.DefaultTable()); err != nil {
-		logger.Fatalf("Invalid preparation image settings: %v", err)
 	}
 	if !fromFile {
 		logger.Info("No config file found, using environment variables only")
@@ -184,11 +205,7 @@ func main() {
 	}
 
 	// A bad identity check interval stops the API before anything is contacted (#1128, D3).
-	identityInterval, err := identityCheckIntervalFromEnv(os.Getenv)
-	if err != nil {
-		logger.Fatalf("Invalid identity check settings: %v", err)
-	}
-	identityMaxStaleness, err := identityMaxStalenessFromEnv(os.Getenv, identityInterval)
+	identityInterval, identityMaxStaleness, err := identityCheckSettings(os.Getenv)
 	if err != nil {
 		logger.Fatalf("Invalid identity check settings: %v", err)
 	}

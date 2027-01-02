@@ -121,6 +121,9 @@ func buildRouter(ctx context.Context, database *gorm.DB, probe health.Pinger, rs
 		}
 		return nil, nil, nil, err
 	}
+	if svc.authProxy != nil && client != nil {
+		svc.authProxy.KeepSignInGroups(client.Client())
+	}
 	// The other Redis consumers' attempts run on ctx too, so a stop signal ends them at once.
 	opts := append([]v2routes.Option{v2routes.WithStartupContext(ctx), v2routes.WithMetrics(svc.metrics)}, svc.options...)
 	opts = append(opts, v2routes.WithStorage(store))

@@ -128,6 +128,16 @@ func identityMaxStalenessFromEnv(getenv func(string) string, interval time.Durat
 	return d, nil
 }
 
+// identityCheckSettings reads how often personal tokens' owners are checked and how long a check may
+// stay without an answer.
+func identityCheckSettings(getenv func(string) string) (interval, maxStaleness time.Duration, err error) {
+	if interval, err = identityCheckIntervalFromEnv(getenv); err != nil {
+		return 0, 0, err
+	}
+	maxStaleness, err = identityMaxStalenessFromEnv(getenv, interval)
+	return interval, maxStaleness, err
+}
+
 // identityStartup reports whether the identity sweep starts and what the API logs about it: the sweep
 // needs the Zitadel caller, which exists only when the login service token is set; without it
 // (allowed outside release mode) stored states are still enforced (#1128, D3).

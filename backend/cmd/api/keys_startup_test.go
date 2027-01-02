@@ -63,8 +63,9 @@ func TestWrongEncryptionKeyRefusesBeforeWriting(t *testing.T) {
 					rand.Read(key)
 					cmd.Env = append(schematest.DatabaseEnvironment(dsn), "ENCRYPTION_KEY="+hex.EncodeToString(key))
 					cmd.Env = append(cmd.Env, storeEnvironment...)
-					// Before the fix, stop the API after migration and before external services.
-					cmd.Env = append(cmd.Env, "STACKWEAVER_HOSTED_IDENTITY_NAME=-invalid")
+					// Without the key check, this stops the API after the migration and before external services.
+					// The API reads it only then: a setting it checks at its start would hide the key check.
+					cmd.Env = append(cmd.Env, "STACKWEAVER_SESSION_IDLE_TIMEOUT=invalid")
 					out, err := cmd.CombinedOutput()
 					var exit *exec.ExitError
 					if errors.As(err, &exit) {
