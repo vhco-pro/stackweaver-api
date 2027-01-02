@@ -147,7 +147,7 @@ type JobInventorySyncWarning struct {
 	SourceID             string  `json:"source-id" doc:"The inventory source's identifier. Empty when kind is inventory_file or constructed_rebuild."`
 	SourceName           string  `json:"source-name" doc:"The inventory source's name, the text inventory file when kind is inventory_file, or the text constructed inventory when kind is constructed_rebuild."`
 	FailedAt             string  `json:"failed-at"`
-	Error                string  `json:"error" doc:"Why, as one of these reasons: the sync failed; the sync was canceled; the sync did not finish within 30 minutes; the sync could not be requested; it has never synced. The sync's own error is in the inventory's sync history."`
+	Error                string  `json:"error" doc:"Why, as one of these reasons: the sync failed; the sync was canceled; the sync did not finish within 30 minutes; the sync could not be requested; it has never synced; its last sync ended without a result; its enabled variable or value changed after its last sync. The sync's own error is in the inventory's sync history."`
 	LastSuccessfulSyncAt *string `json:"last-successful-sync-at" doc:"Null when it never synced successfully."`
 }
 

@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"reflect"
-	"slices"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
@@ -275,9 +274,7 @@ func (h *WorkspaceHandlerV2) moveWorkspace(c *gin.Context, tx *gorm.DB, routed *
 	if update == nil {
 		return nil, false, errWorkspaceMoveAnswered
 	}
-	if proposed.StatePublicationProfile != source.StatePublicationProfile {
-		update.changes["state_publication_profile"] = proposed.StatePublicationProfile
-	}
+	recordWorkspaceSettingsChanges(update.changes, source, &proposed)
 	candidate := proposed
 	if update.vcs != nil {
 		switch {
@@ -339,12 +336,7 @@ func (h *WorkspaceHandlerV2) moveWorkspace(c *gin.Context, tx *gorm.DB, routed *
 		if err := repository.NewTagBindingRepository(tx).ReplaceForWorkspace(proposed.ID, bindings); err != nil {
 			return nil, false, fmt.Errorf("replacing the workspace's tag bindings: %w", err)
 		}
-		keys := make([]string, 0, len(bindings))
-		for _, binding := range bindings {
-			keys = append(keys, binding.Key)
-		}
-		slices.Sort(keys)
-		update.changes["tag_binding_keys"] = slices.Compact(keys)
+		recordTagBindingKeys(update.changes, bindings)
 	}
 	if err := step(7); err != nil {
 		return nil, false, err

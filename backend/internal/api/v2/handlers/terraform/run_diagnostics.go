@@ -191,7 +191,7 @@ func (h *RunHandlerV2) GetPrivateDiagnostics(c *gin.Context) {
 	}
 	workspace, err := h.workspaceRepo.GetByID(run.WorkspaceID)
 	if err != nil {
-		jsonapi.WriteErrorNoDetail(c, http.StatusNotFound, "Run diagnostics not found")
+		jsonapi.WriteLookupErrorNoDetail(c, err, "Run diagnostics not found")
 		return
 	}
 	user, err := h.authService.GetUserFromContext(c)

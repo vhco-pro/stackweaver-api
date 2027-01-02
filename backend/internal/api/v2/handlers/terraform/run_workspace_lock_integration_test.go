@@ -210,6 +210,7 @@ func TestRunCreate_QueuesOnALockedWorkspace(t *testing.T) {
 func TestRunApply_RefusedOnALockedWorkspace(t *testing.T) {
 	for name, columns := range map[string]map[string]any{
 		"a plan that waits for its confirmation": {"status": models.RunStatusPlanned},
+		"a saved plan":                           {"status": models.RunStatusPlannedAndSaved, "save_plan": true},
 		"an apply lost with its launcher":        {"status": models.RunStatusErrored, "error_message": repository.LostDuringApply},
 	} {
 		t.Run(name, func(t *testing.T) {

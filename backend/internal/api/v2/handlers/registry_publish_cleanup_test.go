@@ -104,7 +104,7 @@ func TestRegistryPublish_FailedAttemptIsRemoved(t *testing.T) {
 			f := setupRegistryStoragePublish(t, setupTestDB(t))
 			store := &registryPublishTestStore{Memory: storagetest.NewMemory()}
 			provider := f.provider(t, "cleanup")
-			req, _ := f.providerRequest(t, provider, "amd64", []byte("binary"), false)
+			req, _ := f.providerRequest(t, provider, "amd64", providerArchive("binary"), false)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			hdb := f.db
@@ -177,7 +177,7 @@ func TestRegistryPublish_LostCommitAnswer(t *testing.T) {
 		}
 	}
 	provider := f.provider(t, "lost")
-	req, size := f.providerRequest(t, provider, "amd64", []byte("binary"), false)
+	req, size := f.providerRequest(t, provider, "amd64", providerArchive("binary"), false)
 	rec := serveRegistryPublish(f.router(hdb, store), req)
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("publish with a lost answer returned %d %s, want 500", rec.Code, rec.Body.String())
@@ -214,7 +214,7 @@ func TestRegistryPublish_SweepTakesOverFirst(t *testing.T) {
 		}
 	}
 	provider := f.provider(t, "swept")
-	req, _ := f.providerRequest(t, provider, "amd64", []byte("binary"), false)
+	req, _ := f.providerRequest(t, provider, "amd64", providerArchive("binary"), false)
 	rec := serveRegistryPublish(f.router(f.db, store), req)
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("publish after the sweep took its reservation returned %d %s, want 500", rec.Code, rec.Body.String())

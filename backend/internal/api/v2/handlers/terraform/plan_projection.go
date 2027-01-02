@@ -60,9 +60,19 @@ func projectResourceChange(source map[string]any, index int) map[string]any {
 		(mode != "managed" && mode != "data" && mode != "ephemeral") || len(actions) == 0 {
 		return nil
 	}
+	projected := map[string]any{"actions": actions}
+	// That the plan imports the resource, without the import ID, which can be a value.
+	if _, ok := change["importing"].(map[string]any); ok {
+		projected["importing"] = map[string]any{}
+	}
 	row := map[string]any{
 		"address": address, "name": name, "type": kind, "mode": mode, "resource_index": index,
-		"change": map[string]any{"actions": actions},
+		"change": projected,
+	}
+	if previous, _ := source["previous_address"].(string); previous != rawAddress {
+		if previous = tofu.PublicResourceAddress(previous); previous != "" {
+			row["previous_address"] = previous
+		}
 	}
 	if provider, ok := source["provider_name"].(string); ok && len(provider) <= 255 && planProviderName.MatchString(provider) {
 		row["provider_name"] = provider

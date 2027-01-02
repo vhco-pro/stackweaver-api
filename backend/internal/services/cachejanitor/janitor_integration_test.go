@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -302,6 +303,28 @@ func TestSweep_RemovesEntriesWithoutAPool(t *testing.T) {
 	}
 }
 
+func TestSweep_ContinuesAfterAPoollessEntryCannotBeDeleted(t *testing.T) {
+	db := testDB(t)
+	org := seedOrg(t, db, 0)
+	store := &deniedDeleteStore{agedStore: &agedStore{Memory: storagetest.NewMemory()}}
+	now := time.Now()
+	first := seedEntry(t, db, store, org, nil, "older", 100, now.Add(-time.Hour))
+	second := seedEntry(t, db, store, org, nil, "newer", 100, now)
+	store.first = first.ObjectKey()
+	store.denied = errors.New("AccessDenied")
+
+	j := &Janitor{DB: db, Store: store, DefaultLimit: 1 << 30}
+	if err := j.Sweep(t.Context()); !errors.Is(err, store.denied) {
+		t.Errorf("sweeping cache: %v, want AccessDenied", err)
+	}
+	if !stored(t, store, store.first) || !remaining(t, db, org)[first.Name] {
+		t.Error("the sweep removed the entry or object whose deletion was denied")
+	}
+	if stored(t, store, second.ObjectKey()) || remaining(t, db, org)[second.Name] {
+		t.Error("the sweep left the second poolless entry or its object after a denied delete")
+	}
+}
+
 // Two pools hold the same artifact; evicting it from one leaves the other's copy.
 func TestSweep_EvictsOnePoolsCopy(t *testing.T) {
 	db := testDB(t)
@@ -352,6 +375,27 @@ type agedStore struct {
 	*storagetest.Memory
 	written map[string]time.Time
 	listErr error
+}
+
+type deniedDeleteStore struct {
+	*agedStore
+	first, second string
+	denied        error
+}
+
+func (s *deniedDeleteStore) List(ctx context.Context, prefix string) ([]storage.ObjectInfo, error) {
+	objects, err := s.agedStore.List(ctx, prefix)
+	if len(objects) == 2 && objects[0].Key == s.second {
+		objects[0], objects[1] = objects[1], objects[0]
+	}
+	return objects, err
+}
+
+func (s *deniedDeleteStore) Delete(ctx context.Context, key string) error {
+	if key == s.first && s.denied != nil {
+		return s.denied
+	}
+	return s.Memory.Delete(ctx, key)
 }
 
 func (s *agedStore) List(ctx context.Context, prefix string) ([]storage.ObjectInfo, error) {
@@ -408,6 +452,129 @@ func TestSweep_RemovesAbandonedObjects(t *testing.T) {
 	for what, key := range map[string]string{"a stored entry's object": entry.ObjectKey(), "a recent upload": recent, "an object outside the cache": elsewhere} {
 		if !stored(t, store, key) {
 			t.Errorf("%s was removed", what)
+		}
+	}
+}
+
+func TestSweep_ContinuesAfterAnAbandonedObjectCannotBeDeleted(t *testing.T) {
+	db := testDB(t)
+	org := seedOrg(t, db, 0)
+	pool := seedPool(t, db, org)
+	denied := errors.New("AccessDenied")
+	store := &deniedDeleteStore{
+		agedStore: &agedStore{Memory: storagetest.NewMemory(), written: map[string]time.Time{}},
+		first:     models.CacheObjectKey(org, *pool, "tofu", newDigest()),
+		second:    models.CacheObjectKey(org, *pool, "tofu", newDigest()),
+		denied:    denied,
+	}
+	for _, key := range []string{store.first, store.second} {
+		if err := store.Put(t.Context(), key, []byte("bytes")); err != nil {
+			t.Fatal(err)
+		}
+		store.written[key] = time.Now().Add(-25 * time.Hour)
+	}
+
+	j := &Janitor{DB: db, Store: store, DefaultLimit: 1 << 30}
+	if err := j.Sweep(t.Context()); !errors.Is(err, denied) {
+		t.Errorf("sweeping cache: %v, want AccessDenied", err)
+	}
+	if !stored(t, store, store.first) {
+		t.Error("the sweep removed the object whose deletion was denied")
+	}
+	if stored(t, store, store.second) {
+		t.Error("the sweep left the second abandoned object after a denied delete")
+	}
+	store.denied = nil
+	if err := j.Sweep(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if stored(t, store, store.first) {
+		t.Error("the next sweep did not retry the denied delete")
+	}
+}
+
+type failingDeletesStore struct {
+	*agedStore
+	deleteErr    error
+	succeedOn    int
+	attempts     int
+	withDeadline int
+}
+
+func (s *failingDeletesStore) Delete(ctx context.Context, key string) error {
+	s.attempts++
+	if _, ok := ctx.Deadline(); ok {
+		s.withDeadline++
+	}
+	if s.attempts == s.succeedOn {
+		return s.Memory.Delete(ctx, key)
+	}
+	return s.deleteErr
+}
+
+func TestSweep_BoundsDeleteFailures(t *testing.T) {
+	const objects = 8
+	for _, kind := range []string{"abandoned objects", "poolless entries"} {
+		for _, scenario := range []struct {
+			name      string
+			err       error
+			succeedOn int
+			attempts  int
+			failed    int
+		}{
+			{"access denied", errors.New("AccessDenied"), 0, objects, objects},
+			{"consecutive timeouts", context.DeadlineExceeded, 3, 6, 5},
+		} {
+			t.Run(kind+"/"+scenario.name, func(t *testing.T) {
+				db := testDB(t)
+				org := seedOrg(t, db, 0)
+				store := &failingDeletesStore{
+					agedStore: &agedStore{Memory: storagetest.NewMemory(), written: map[string]time.Time{}},
+					deleteErr: scenario.err,
+					succeedOn: scenario.succeedOn,
+				}
+				now := time.Now()
+				if kind == "abandoned objects" {
+					pool := seedPool(t, db, org)
+					for range objects {
+						key := models.CacheObjectKey(org, *pool, "tofu", newDigest())
+						if err := store.Put(t.Context(), key, []byte("cache")); err != nil {
+							t.Fatal(err)
+						}
+						store.written[key] = now.Add(-25 * time.Hour)
+					}
+				} else {
+					for i := range objects {
+						seedEntry(t, db, store, org, nil, fmt.Sprint(i), 100, now.Add(time.Duration(i)*time.Minute))
+					}
+				}
+
+				j := &Janitor{DB: db, Store: store, DefaultLimit: 1 << 30}
+				err := j.Sweep(t.Context())
+				wantCount := fmt.Sprintf("%d cache", scenario.failed)
+				if !errors.Is(err, scenario.err) || !strings.Contains(err.Error(), wantCount) || strings.Count(err.Error(), scenario.err.Error()) != 1 {
+					t.Errorf("sweep reported %v, want the count %q and one instance of %v", err, wantCount, scenario.err)
+				}
+				if store.attempts != scenario.attempts || store.withDeadline != store.attempts {
+					t.Errorf("sweep tried %d deletes (%d with a deadline), want %d with a deadline", store.attempts, store.withDeadline, scenario.attempts)
+				}
+				left, err := store.List(t.Context(), models.CacheStorageRoot)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantLeft := objects
+				if scenario.succeedOn > 0 {
+					wantLeft--
+				}
+				if len(left) != wantLeft {
+					t.Errorf("sweep left %d objects, want %d", len(left), wantLeft)
+				}
+				if kind == "poolless entries" {
+					if got := len(remaining(t, db, org)); got != wantLeft {
+						t.Errorf("sweep left %d entries, want %d", got, wantLeft)
+					}
+				}
+			})
 		}
 	}
 }

@@ -5,11 +5,13 @@
 package routes_test
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -25,6 +27,7 @@ import (
 	"github.com/michielvha/stackweaver/core/models"
 	"github.com/michielvha/stackweaver/core/repository"
 	"github.com/michielvha/stackweaver/core/services/vcs"
+	"gorm.io/gorm"
 )
 
 type vcsBrowseTransport func(*http.Request) (*http.Response, error)
@@ -61,6 +64,12 @@ func TestVCSConnectionVisibility(t *testing.T) {
 			io.WriteString(w, `[{"name":"main"}]`)
 		case "/repos/source/infra/contents/site.yml":
 			io.WriteString(w, `{"type":"file","encoding":"base64","content":"YQ=="}`)
+		case "/repos/source/infra/contents/missing.yml":
+			w.WriteHeader(http.StatusNotFound)
+			io.WriteString(w, `{"message":"Not Found"}`)
+		case "/repos/source/infra/contents/timeout.yml":
+			w.WriteHeader(http.StatusGatewayTimeout)
+			io.WriteString(w, `{"message":"Gateway Timeout"}`)
 		case "/repos/source/infra/commits/main":
 			io.WriteString(w, "sha")
 		case "/repos/source/infra/git/trees/sha":
@@ -86,6 +95,9 @@ func TestVCSConnectionVisibility(t *testing.T) {
 	app.SetEndpoints(gh.URL, gh.URL)
 	transport := http.DefaultTransport
 	http.DefaultTransport = vcsBrowseTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host == "dev.azure.com" && req.URL.Query().Get("path") == "timeout.yml" {
+			return nil, context.DeadlineExceeded
+		}
 		if req.URL.Host == "api.github.com" {
 			req = req.Clone(req.Context())
 			req.URL.Scheme, req.URL.Host = "http", strings.TrimPrefix(gh.URL, "http://")
@@ -98,6 +110,9 @@ func TestVCSConnectionVisibility(t *testing.T) {
 		}
 		adoCalls.Add(1)
 		body := `{"value":[]}`
+		if req.URL.Query().Get("path") == "missing.yml" {
+			return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"typeKey":"GitItemNotFoundException"}`)), Request: req}, nil
+		}
 		if strings.HasSuffix(req.URL.Path, "/items") {
 			body = `{"value":[{"path":"/site.yml"}]}`
 		}
@@ -344,6 +359,43 @@ func TestVCSConnectionVisibility(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("file lookup errors", func(t *testing.T) {
+		for _, conn := range []models.VCSConnection{personal, azure} {
+			for file, want := range map[string]int{"missing.yml": http.StatusNotFound, "timeout.yml": http.StatusServiceUnavailable} {
+				path := "/api/v2/vcs-connections/" + conn.ID.String() + "/repositories/source/infra/contents/" + file
+				got := f.do(t, http.MethodGet, path, f.manager)
+				if got.Code != want {
+					t.Errorf("%s %s: HTTP %d %s, want %d", conn.Provider, file, got.Code, got.Body, want)
+				}
+			}
+		}
+	})
+	t.Run("grant preload failure preserves concealment", func(t *testing.T) {
+		const hook = "test:vcs_grants_unavailable"
+		if err := db.Callback().Query().Before("gorm:query").Register(hook, func(tx *gorm.DB) {
+			if !tx.DryRun && tx.Statement.Table == "vcs_connection_allowed_projects" {
+				_ = tx.AddError(errors.New("project grant preload unavailable"))
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := db.Callback().Query().Remove(hook); err != nil {
+				t.Error(err)
+			}
+		}()
+		const base = "/api/v2/vcs-connections/"
+		got := f.do(t, http.MethodGet, base+github.ID.String(), f.member)
+		want := f.do(t, http.MethodGet, base+uuid.NewString(), f.member)
+		if want.Code != http.StatusNotFound || got.Code != want.Code || got.Body.String() != want.Body.String() {
+			t.Errorf("hidden connection answers %d %s, absent %d %s", got.Code, got.Body, want.Code, want.Body)
+		}
+		visible := f.do(t, http.MethodGet, base+github.ID.String(), userToken)
+		if visible.Code != http.StatusServiceUnavailable {
+			t.Errorf("visible connection: HTTP %d %s, want 503", visible.Code, visible.Body)
+		}
+	})
 
 	t.Run("refused token", func(t *testing.T) {
 		if err := db.Model(&personal).Update("access_token", refusedToken).Error; err != nil {

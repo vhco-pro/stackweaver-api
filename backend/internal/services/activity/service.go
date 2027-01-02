@@ -28,7 +28,7 @@ func NewService(auditRepo *repository.AuditLogRepository) *Service {
 // pagination contract (#773).
 func (s *Service) GetRecentActivities(ctx context.Context, userID *uuid.UUID, organizationID *uuid.UUID, limit int) ([]repository.ActivityRow, int64, error) {
 	filters := repository.AuditLogFilters{
-		UserID:         userID,
+		Own:            userID,
 		OrganizationID: organizationID,
 	}
 

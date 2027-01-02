@@ -3,8 +3,12 @@
 package handlers
 
 import (
+	"cmp"
 	"errors"
+	"fmt"
 	"net/http"
+	"slices"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -52,20 +56,8 @@ func NewTeamWorkspaceAccessHandlerV2(
 
 type CreateTeamWorkspaceAccessRequestV2 struct {
 	Data struct {
-		Type       string `json:"type" binding:"required"`
-		Attributes struct {
-			// Fixed access level (optional: "admin", "read", "plan", "write", "custom")
-			Access *string `json:"access,omitempty"`
-
-			// Custom permissions (top-level attributes in JSON:API, not nested)
-			// These are sent as top-level attributes when using custom permissions
-			Runs             *string `json:"runs,omitempty"`              // "read", "plan", "apply"
-			Variables        *string `json:"variables,omitempty"`         // "none", "read", "write"
-			StateVersions    *string `json:"state-versions,omitempty"`    // "none", "read", "read-outputs", "write"
-			SentinelMocks    *string `json:"sentinel-mocks,omitempty"`    // "none", "read"
-			WorkspaceLocking *bool   `json:"workspace-locking,omitempty"` // boolean
-			RunTasks         *bool   `json:"run-tasks,omitempty"`         // boolean
-		} `json:"attributes"`
+		Type          string                   `json:"type" binding:"required"`
+		Attributes    teamWorkspaceAccessInput `json:"attributes"`
 		Relationships struct {
 			Team struct {
 				Data struct {
@@ -85,22 +77,96 @@ type CreateTeamWorkspaceAccessRequestV2 struct {
 
 type UpdateTeamWorkspaceAccessRequestV2 struct {
 	Data struct {
-		ID         string `json:"id,omitempty" doc:"On PATCH, a nonempty ID must identify the resource selected by the URL."`
-		Type       string `json:"type" binding:"required"`
-		Attributes struct {
-			// Fixed access level (optional: "admin", "read", "plan", "write", "custom")
-			Access *string `json:"access,omitempty"`
-
-			// Custom permissions (top-level attributes in JSON:API, not nested)
-			// These are sent as top-level attributes when using custom permissions
-			Runs             *string `json:"runs,omitempty"`              // "read", "plan", "apply"
-			Variables        *string `json:"variables,omitempty"`         // "none", "read", "write"
-			StateVersions    *string `json:"state-versions,omitempty"`    // "none", "read", "read-outputs", "write"
-			SentinelMocks    *string `json:"sentinel-mocks,omitempty"`    // "none", "read"
-			WorkspaceLocking *bool   `json:"workspace-locking,omitempty"` // boolean
-			RunTasks         *bool   `json:"run-tasks,omitempty"`         // boolean
-		} `json:"attributes"`
+		ID         string                   `json:"id,omitempty" doc:"On PATCH, a nonempty ID must identify the resource selected by the URL."`
+		Type       string                   `json:"type" binding:"required"`
+		Attributes teamWorkspaceAccessInput `json:"attributes"`
 	} `json:"data" binding:"required"`
+}
+
+type teamWorkspaceAccessInput struct {
+	Access           *string `json:"access,omitempty"`
+	Runs             *string `json:"runs,omitempty"`
+	Variables        *string `json:"variables,omitempty"`
+	StateVersions    *string `json:"state-versions,omitempty"`
+	SentinelMocks    *string `json:"sentinel-mocks,omitempty"`
+	WorkspaceLocking *bool   `json:"workspace-locking,omitempty"`
+	RunTasks         *bool   `json:"run-tasks,omitempty"`
+}
+
+var errFixedTeamGrant = errors.New("the grant has a fixed access level")
+
+func checkTeamGrantChoice(name string, value *string, allowed ...string) error {
+	if value != nil && !slices.Contains(allowed, *value) {
+		return fmt.Errorf("%s must be one of: %s", name, strings.Join(allowed, ", "))
+	}
+	return nil
+}
+
+func checkTeamGrantLevel(level *string, custom bool, allowed ...string) error {
+	if err := checkTeamGrantChoice("access", level, allowed...); err != nil {
+		return err
+	}
+	if level != nil && *level != "custom" && custom {
+		return errors.New("custom permissions require access to be 'custom'")
+	}
+	return nil
+}
+
+func writeTeamGrantError(c *gin.Context, err error) {
+	if errors.Is(err, errFixedTeamGrant) {
+		jsonapi.WriteError(c, http.StatusConflict, "Conflict", "This grant has a fixed access level. Reopen the grant to see its current access.")
+		return
+	}
+	jsonapi.WriteError(c, http.StatusUnprocessableEntity, "Unprocessable Entity", err.Error())
+}
+
+func (in teamWorkspaceAccessInput) apply(access *models.TeamWorkspaceAccess, creating bool) error {
+	level := ""
+	if in.Access != nil {
+		level = *in.Access
+	}
+	custom := in.Runs != nil || in.Variables != nil || in.StateVersions != nil ||
+		in.SentinelMocks != nil || in.WorkspaceLocking != nil || in.RunTasks != nil
+	if err := checkTeamGrantLevel(in.Access, custom, "admin", "read", "plan", "write", "custom"); err != nil {
+		return err
+	}
+	if level == "" && !custom {
+		if creating {
+			return errors.New("access or custom permissions are required")
+		}
+		return nil
+	}
+	if level != "" && level != "custom" {
+		access.Access = &level
+		access.Runs, access.Variables, access.StateVersions = nil, nil, nil
+		access.SentinelMocks, access.WorkspaceLocking, access.RunTasks = nil, nil, nil
+		return nil
+	}
+	fixed := access.Access != nil && *access.Access != "custom"
+	if fixed && level != "custom" {
+		return errFixedTeamGrant
+	}
+	if err := errors.Join(
+		checkTeamGrantChoice("runs", in.Runs, "read", "plan", "apply"),
+		checkTeamGrantChoice("variables", in.Variables, "none", "read", "write"),
+		checkTeamGrantChoice("state-versions", in.StateVersions, "none", "read-outputs", "read", "write"),
+		checkTeamGrantChoice("sentinel-mocks", in.SentinelMocks, "none", "read"),
+	); err != nil {
+		return err
+	}
+	if creating || fixed {
+		defaults := defaultTeamWorkspacePermissions()
+		access.Access = nil
+		access.Runs, access.Variables, access.StateVersions = &defaults.Runs, &defaults.Variables, &defaults.StateVersions
+		access.SentinelMocks, access.WorkspaceLocking, access.RunTasks = &defaults.SentinelMocks, &defaults.WorkspaceLocking, &defaults.RunTasks
+	}
+	access.Runs = cmp.Or(in.Runs, access.Runs)
+	access.Variables = cmp.Or(in.Variables, access.Variables)
+	access.StateVersions = cmp.Or(in.StateVersions, access.StateVersions)
+	access.SentinelMocks = cmp.Or(in.SentinelMocks, access.SentinelMocks)
+	access.WorkspaceLocking = cmp.Or(in.WorkspaceLocking, access.WorkspaceLocking)
+	access.RunTasks = cmp.Or(in.RunTasks, access.RunTasks)
+	return nil
 }
 
 func defaultTeamWorkspacePermissions() TeamWorkspacePermissions {
@@ -115,40 +181,20 @@ func defaultTeamWorkspacePermissions() TeamWorkspacePermissions {
 // formatTeamWorkspaceAccessResponse formats a team workspace access in TFE-compatible JSON:API format
 // TFE uses type "team-workspaces" (not "team-workspace-accesses")
 func formatTeamWorkspaceAccessResponse(access *models.TeamWorkspaceAccess) jsonapi.Resource[TeamWorkspaceAccessAttributes] {
-	attributes := TeamWorkspaceAccessAttributes{}
-
-	// Check if we have custom permissions (any permission field is set)
-	hasCustomPermissions := access.Runs != nil || access.Variables != nil || access.StateVersions != nil ||
-		access.SentinelMocks != nil || access.WorkspaceLocking != nil || access.RunTasks != nil
-
-	// TFE behavior: If custom permissions are set, access should be "custom"
-	// If fixed access level is set, use that
-	if hasCustomPermissions {
-		// Custom permissions: set access to "custom", with TFE's defaults where unspecified
-		attributes.Access = "custom"
-		permissions := defaultTeamWorkspacePermissions()
-		if access.Runs != nil {
-			permissions.Runs = *access.Runs
+	attributes := TeamWorkspaceAccessAttributes{Access: "custom"}
+	if access.Access == nil || *access.Access == "custom" {
+		defaults := defaultTeamWorkspacePermissions()
+		attributes.TeamWorkspacePermissions = TeamWorkspacePermissions{
+			Runs:             *cmp.Or(access.Runs, new("")),
+			Variables:        *cmp.Or(access.Variables, &defaults.Variables),
+			StateVersions:    *cmp.Or(access.StateVersions, &defaults.StateVersions),
+			SentinelMocks:    *cmp.Or(access.SentinelMocks, &defaults.SentinelMocks),
+			WorkspaceLocking: *cmp.Or(access.WorkspaceLocking, &defaults.WorkspaceLocking),
+			RunTasks:         *cmp.Or(access.RunTasks, &defaults.RunTasks),
 		}
-		if access.Variables != nil {
-			permissions.Variables = *access.Variables
-		}
-		if access.StateVersions != nil {
-			permissions.StateVersions = *access.StateVersions
-		}
-		if access.SentinelMocks != nil {
-			permissions.SentinelMocks = *access.SentinelMocks
-		}
-		if access.WorkspaceLocking != nil {
-			permissions.WorkspaceLocking = *access.WorkspaceLocking
-		}
-		if access.RunTasks != nil {
-			permissions.RunTasks = *access.RunTasks
-		}
-		attributes.Permissions = &permissions
-	} else if access.Access != nil {
-		// Fixed access level: use the access value
+	} else {
 		attributes.Access = *access.Access
+		attributes.TeamWorkspacePermissions = fixedWorkspacePermissions(attributes.Access)
 	}
 
 	return jsonapi.Resource[TeamWorkspaceAccessAttributes]{
@@ -163,6 +209,40 @@ func formatTeamWorkspaceAccessResponse(access *models.TeamWorkspaceAccess) jsona
 			Self: "/api/v2/team-workspaces/" + access.ID.String(), // TFE-compatible self link
 		},
 	}
+}
+
+// Fixed levels report Stackweaver's grants, including its Sentinel mocks mapping.
+func fixedWorkspacePermissions(level string) TeamWorkspacePermissions {
+	grants := rbac.WorkspaceLevelPermissions(level)
+	permissions := TeamWorkspacePermissions{
+		Variables: "none", StateVersions: "none", SentinelMocks: "none",
+		WorkspaceLocking: grants[rbac.PermissionWorkspaceLocking],
+		RunTasks:         grants[rbac.PermissionRunTasks],
+	}
+	switch {
+	case grants[rbac.PermissionRunWrite]:
+		permissions.Runs = "apply"
+	case grants[rbac.PermissionRuns]:
+		permissions.Runs = "plan"
+	case grants[rbac.PermissionRunRead]:
+		permissions.Runs = "read"
+	}
+	switch {
+	case grants[rbac.PermissionFullStateWrite]:
+		permissions.StateVersions = "write"
+	case grants[rbac.PermissionFullStateRead]:
+		permissions.StateVersions = "read"
+	}
+	if grants[rbac.PermissionVariables] {
+		permissions.Variables = "read"
+		if grants[rbac.PermissionWorkspaceWrite] {
+			permissions.Variables = "write"
+		}
+	}
+	if grants[rbac.PermissionSentinelMocks] {
+		permissions.SentinelMocks = "read"
+	}
+	return permissions
 }
 
 // List lists team access for a workspace
@@ -190,7 +270,7 @@ func (h *TeamWorkspaceAccessHandlerV2) list(c *gin.Context, workspaceID string, 
 	// Verify workspace exists
 	workspace, err := h.workspaceRepo.GetByID(workspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 
@@ -311,7 +391,7 @@ func (h *TeamWorkspaceAccessHandlerV2) Create(c *gin.Context) {
 	// Verify workspace exists
 	workspace, err := h.workspaceRepo.GetByID(workspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 
@@ -369,124 +449,20 @@ func (h *TeamWorkspaceAccessHandlerV2) Create(c *gin.Context) {
 
 	// The team is one of the workspace's organization; one of another organization is answered
 	// as one that does not exist.
-	team, err := h.teamRepo.GetByID(teamID)
-	if err != nil || team.OrganizationID != org.ID {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Team not found")
-		return
-	}
 	// Granting a team access takes seeing the team (team_access_visibility.go).
-	if !teamVisibleTo(c, h.rbacService, user.ID, team) {
+	team, ok := visibleTeamByID(c, h.rbacService, h.teamRepo, user.ID, teamID)
+	if !ok {
+		return
+	}
+	if team.OrganizationID != org.ID {
+		jsonapi.WriteError(c, http.StatusNotFound, jsonapi.TitleNotFound, "Team not found")
 		return
 	}
 
-	// Validate: either access OR custom permissions, not both (unless access is "custom")
-	attrs := req.Data.Attributes
-	hasAccess := attrs.Access != nil && *attrs.Access != ""
-
-	// Check if custom permissions are provided (top-level attributes, not nested)
-	hasCustomPermissions := attrs.Runs != nil || attrs.Variables != nil || attrs.StateVersions != nil ||
-		attrs.SentinelMocks != nil || attrs.WorkspaceLocking != nil || attrs.RunTasks != nil
-
-	// When using custom permissions, provider sends access="custom" AND permission attributes
-	// This is valid - "custom" access means use the permission attributes
-	isCustomAccess := hasAccess && *attrs.Access == "custom"
-
-	if hasAccess && hasCustomPermissions && !isCustomAccess {
-		jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "Cannot provide both 'access' and custom permission attributes unless access is 'custom'. Use either 'access' OR custom permission attributes")
+	accessEntry := &models.TeamWorkspaceAccess{TeamID: teamID, WorkspaceID: workspaceID}
+	if err := req.Data.Attributes.apply(accessEntry, true); err != nil {
+		writeTeamGrantError(c, err)
 		return
-	}
-
-	if !hasAccess && !hasCustomPermissions {
-		jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "Must provide either 'access' or custom permission attributes")
-		return
-	}
-
-	// Build TeamWorkspaceAccess model
-	accessEntry := &models.TeamWorkspaceAccess{
-		TeamID:      teamID,
-		WorkspaceID: workspaceID,
-	}
-
-	// Set access level or custom permissions
-	// If access is "custom", ignore it and use permissions block instead
-	if hasAccess && !isCustomAccess {
-		access := *attrs.Access
-		// Validate access level (excluding "custom" which is handled separately)
-		if access != "admin" && access != "read" && access != "plan" && access != "write" {
-			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "access must be one of: admin, read, plan, write, custom")
-			return
-		}
-		accessEntry.Access = &access
-	} else if hasCustomPermissions || isCustomAccess {
-		// Custom permissions: access should be nil in database, permission attributes will be used
-		// When access="custom" is sent, we ignore it and use the permission attributes
-		// Parse custom permissions (all fields are required when using custom permissions)
-
-		// Runs permission (required for custom)
-		if attrs.Runs == nil {
-			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "runs is required when using custom permissions")
-			return
-		}
-		runsVal := *attrs.Runs
-		if runsVal != "read" && runsVal != "plan" && runsVal != "apply" {
-			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "runs must be one of: read, plan, apply")
-			return
-		}
-		accessEntry.Runs = &runsVal
-
-		// Variables permission (required for custom)
-		if attrs.Variables == nil {
-			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "variables is required when using custom permissions")
-			return
-		}
-		variablesVal := *attrs.Variables
-		if variablesVal != "none" && variablesVal != "read" && variablesVal != "write" {
-			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "variables must be one of: none, read, write")
-			return
-		}
-		accessEntry.Variables = &variablesVal
-
-		// State versions permission (required for custom)
-		if attrs.StateVersions == nil {
-			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "state-versions is required when using custom permissions")
-			return
-		}
-		stateVersionsVal := *attrs.StateVersions
-		if stateVersionsVal != "none" && stateVersionsVal != "read" && stateVersionsVal != "read-outputs" && stateVersionsVal != "write" {
-			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "state-versions must be one of: none, read, read-outputs, write")
-			return
-		}
-		accessEntry.StateVersions = &stateVersionsVal
-
-		// Sentinel mocks permission (required for custom)
-		if attrs.SentinelMocks == nil {
-			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "sentinel-mocks is required when using custom permissions")
-			return
-		}
-		sentinelMocksVal := *attrs.SentinelMocks
-		if sentinelMocksVal != "none" && sentinelMocksVal != "read" {
-			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "sentinel-mocks must be one of: none, read")
-			return
-		}
-		accessEntry.SentinelMocks = &sentinelMocksVal
-
-		// Workspace locking (required for custom)
-		if attrs.WorkspaceLocking == nil {
-			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "workspace-locking is required when using custom permissions")
-			return
-		}
-		accessEntry.WorkspaceLocking = attrs.WorkspaceLocking
-
-		// Run tasks (required for custom)
-		if attrs.RunTasks == nil {
-			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "run-tasks is required when using custom permissions")
-			return
-		}
-		accessEntry.RunTasks = attrs.RunTasks
-
-		// When using custom permissions, Access field should be nil (not "custom")
-		// The "custom" value is only used in API responses, not stored in DB
-		accessEntry.Access = nil
 	}
 
 	// Check if access already exists
@@ -538,7 +514,7 @@ func (h *TeamWorkspaceAccessHandlerV2) accessFromRoute(c *gin.Context, userID uu
 
 	access, err = h.teamRepo.GetWorkspaceAccessByID(accessID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Team workspace access not found")
+		jsonapi.WriteLookupError(c, err, "Team workspace access not found")
 		return nil, false
 	}
 
@@ -593,7 +569,7 @@ func (h *TeamWorkspaceAccessHandlerV2) Get(c *gin.Context) {
 	// Verify workspace exists and user has access
 	workspace, err := h.workspaceRepo.GetByID(access.WorkspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 
@@ -645,7 +621,7 @@ func (h *TeamWorkspaceAccessHandlerV2) Update(c *gin.Context) {
 	// Get workspace to get project ID
 	workspace, err := h.workspaceRepo.GetByID(access.WorkspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 
@@ -721,100 +697,9 @@ func applyTeamWorkspaceAccessPatch(c *gin.Context, permissions *rbac.Service, us
 		return false
 	}
 
-	// Validate: either access OR custom permissions, not both (unless access is "custom")
-	attrs := req.Data.Attributes
-	hasAccess := attrs.Access != nil && *attrs.Access != ""
-
-	// Check if custom permissions are provided (top-level attributes, not nested)
-	hasCustomPermissions := attrs.Runs != nil || attrs.Variables != nil || attrs.StateVersions != nil ||
-		attrs.SentinelMocks != nil || attrs.WorkspaceLocking != nil || attrs.RunTasks != nil
-
-	// When using custom permissions, provider sends access="custom" AND permission attributes
-	isCustomAccess := hasAccess && *attrs.Access == "custom"
-
-	if hasAccess && hasCustomPermissions && !isCustomAccess {
-		jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "Cannot provide both 'access' and custom permission attributes unless access is 'custom'. Use either 'access' OR custom permission attributes")
+	if err := req.Data.Attributes.apply(access, false); err != nil {
+		writeTeamGrantError(c, err)
 		return false
-	}
-
-	// Update access level or custom permissions
-	if hasAccess && !isCustomAccess {
-		accessVal := *attrs.Access
-		// Validate access level (excluding "custom" which is handled separately)
-		if accessVal != "admin" && accessVal != "read" && accessVal != "plan" && accessVal != "write" {
-			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "access must be one of: admin, read, plan, write, custom")
-			return false
-		}
-		// Clear custom permissions and set access
-		access.Access = &accessVal
-		access.Runs = nil
-		access.Variables = nil
-		access.StateVersions = nil
-		access.SentinelMocks = nil
-		access.WorkspaceLocking = nil
-		access.RunTasks = nil
-	} else if hasCustomPermissions || isCustomAccess {
-		if access.Access != nil {
-			if !isCustomAccess {
-				jsonapi.WriteError(c, http.StatusConflict, "Conflict", "This grant has a fixed access level. Reopen the grant to see its current access.")
-				return false
-			}
-			defaults := defaultTeamWorkspacePermissions()
-			access.Runs = &defaults.Runs
-			access.Variables = &defaults.Variables
-			access.StateVersions = &defaults.StateVersions
-			access.SentinelMocks = &defaults.SentinelMocks
-			access.WorkspaceLocking = &defaults.WorkspaceLocking
-			access.RunTasks = &defaults.RunTasks
-		}
-
-		// Parse custom permissions (top-level attributes)
-		if attrs.Runs != nil {
-			runsVal := *attrs.Runs
-			if runsVal != "read" && runsVal != "plan" && runsVal != "apply" {
-				jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "runs must be one of: read, plan, apply")
-				return false
-			}
-			access.Runs = &runsVal
-		}
-
-		if attrs.Variables != nil {
-			variablesVal := *attrs.Variables
-			if variablesVal != "none" && variablesVal != "read" && variablesVal != "write" {
-				jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "variables must be one of: none, read, write")
-				return false
-			}
-			access.Variables = &variablesVal
-		}
-
-		if attrs.StateVersions != nil {
-			stateVersionsVal := *attrs.StateVersions
-			if stateVersionsVal != "none" && stateVersionsVal != "read" && stateVersionsVal != "read-outputs" && stateVersionsVal != "write" {
-				jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "state-versions must be one of: none, read, read-outputs, write")
-				return false
-			}
-			access.StateVersions = &stateVersionsVal
-		}
-
-		if attrs.SentinelMocks != nil {
-			sentinelMocksVal := *attrs.SentinelMocks
-			if sentinelMocksVal != "none" && sentinelMocksVal != "read" {
-				jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "sentinel-mocks must be one of: none, read")
-				return false
-			}
-			access.SentinelMocks = &sentinelMocksVal
-		}
-
-		if attrs.WorkspaceLocking != nil {
-			access.WorkspaceLocking = attrs.WorkspaceLocking
-		}
-
-		if attrs.RunTasks != nil {
-			access.RunTasks = attrs.RunTasks
-		}
-
-		// Clear access level when using custom permissions
-		access.Access = nil
 	}
 
 	return true
@@ -838,7 +723,7 @@ func (h *TeamWorkspaceAccessHandlerV2) Delete(c *gin.Context) {
 	// Get workspace to get project ID
 	workspace, err := h.workspaceRepo.GetByID(access.WorkspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 

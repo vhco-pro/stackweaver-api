@@ -114,7 +114,7 @@ func (h *RunTriggerHandlerV2) Create(c *gin.Context) {
 	targetID := c.Param("id")
 	target, err := h.workspaceRepo.GetByID(targetID)
 	if err != nil {
-		rtError(c, http.StatusNotFound, "Not Found", "Target workspace not found")
+		jsonapi.WriteLookupError(c, err, "Target workspace not found")
 		return
 	}
 
@@ -152,7 +152,7 @@ func (h *RunTriggerHandlerV2) Create(c *gin.Context) {
 
 	source, err := h.workspaceRepo.GetByID(sourceID)
 	if err != nil {
-		rtError(c, http.StatusNotFound, "Not Found", "Source (sourceable) workspace not found")
+		jsonapi.WriteLookupError(c, err, "Source (sourceable) workspace not found")
 		return
 	}
 	// The caller must at least be able to read the source workspace (you can't wire a trigger from a
@@ -197,7 +197,7 @@ func (h *RunTriggerHandlerV2) GetByID(c *gin.Context) {
 	// Reading requires read on the target workspace.
 	target, err := h.workspaceRepo.GetByID(rt.WorkspaceID)
 	if err != nil {
-		rtError(c, http.StatusNotFound, "Not Found", "Target workspace not found")
+		jsonapi.WriteLookupError(c, err, "Target workspace not found")
 		return
 	}
 	if !h.checkWorkspacePermission(c, target, rbac.PermissionWorkspaceRead, "Run trigger not found") {
@@ -220,7 +220,7 @@ func (h *RunTriggerHandlerV2) Delete(c *gin.Context) {
 	}
 	target, err := h.workspaceRepo.GetByID(rt.WorkspaceID)
 	if err != nil {
-		rtError(c, http.StatusNotFound, "Not Found", "Target workspace not found")
+		jsonapi.WriteLookupError(c, err, "Target workspace not found")
 		return
 	}
 	user, err := h.authService.GetUserFromContext(c)
@@ -255,7 +255,7 @@ func (h *RunTriggerHandlerV2) ListByWorkspace(c *gin.Context) {
 	workspaceID := c.Param("id")
 	ws, err := h.workspaceRepo.GetByID(workspaceID)
 	if err != nil {
-		rtError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 	if !h.checkWorkspacePermission(c, ws, rbac.PermissionWorkspaceRead, "Workspace not found") {

@@ -4,7 +4,6 @@ package ansible
 
 import (
 	"context"
-	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -16,7 +15,6 @@ import (
 	"github.com/michielvha/stackweaver/core/repository"
 	"github.com/michielvha/stackweaver/core/services/ansible"
 	"github.com/michielvha/stackweaver/core/services/variable"
-	"gorm.io/gorm"
 )
 
 // variableExplainer is the variable service's merge explanation.
@@ -159,12 +157,8 @@ func (h *EffectiveVariablesHandler) Get(c *gin.Context) {
 		return
 	}
 	tpl, err := h.templateRepo.GetByID(id)
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Job template not found")
-		return
-	}
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusInternalServerError, "Internal Server Error", "Failed to read the job template")
+		jsonapi.WriteLookupError(c, err, "Job template not found")
 		return
 	}
 	user, err := h.authService.GetUserFromContext(c)

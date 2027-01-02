@@ -544,7 +544,7 @@ type GitHostKeyScanAttributes struct {
 func (h *VCSConnectionHandlerV2) ScanGitHostKeys(c *gin.Context) {
 	org, err := h.orgRepo.GetByName(c.Param("name"))
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 	if !h.authorizeGitAdminKey(c, org.ID) ||

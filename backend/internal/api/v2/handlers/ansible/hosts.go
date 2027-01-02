@@ -3,6 +3,7 @@
 package ansible
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -25,6 +26,7 @@ type HostHandler struct {
 	inventoryRepo    *repository.AnsibleInventoryRepository
 	authService      *auth.Service
 	rbacService      *rbac.Service
+	inventoryQueue
 }
 
 // NewHostHandler creates a new host handler
@@ -49,12 +51,12 @@ func NewHostHandler(
 func (h *HostHandler) authorizeHost(c *gin.Context, hostID uuid.UUID, write bool) (*models.AnsibleInventoryHost, bool) {
 	host, err := h.inventoryService.GetHost(c.Request.Context(), hostID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Host not found")
+		jsonapi.WriteLookupError(c, err, "Host not found")
 		return nil, false
 	}
 	inventory, err := h.inventoryService.GetInventory(c.Request.Context(), host.InventoryID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Inventory not found")
+		jsonapi.WriteLookupError(c, err, "Inventory not found")
 		return nil, false
 	}
 	if !authorizeInventoryResource(c, h.authService, h.rbacService, inventory, write, "Host not found") {
@@ -68,7 +70,7 @@ func (h *HostHandler) authorizeHost(c *gin.Context, hostID uuid.UUID, write bool
 func (h *HostHandler) authorizeInventoryByID(c *gin.Context, inventoryID uuid.UUID, write bool) bool {
 	inventory, err := h.inventoryService.GetInventory(c.Request.Context(), inventoryID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Inventory not found")
+		jsonapi.WriteLookupError(c, err, "Inventory not found")
 		return false
 	}
 	return authorizeInventoryResource(c, h.authService, h.rbacService, inventory, write, "Inventory not found")
@@ -231,16 +233,21 @@ func (h *HostHandler) Create(c *gin.Context) {
 		enabled = *req.Data.Attributes.Enabled
 	}
 
-	host, err := h.inventoryService.CreateHost(
-		c.Request.Context(),
-		inventoryID,
-		req.Data.Attributes.Name,
-		req.Data.Attributes.Description,
-		req.Data.Attributes.Hostname,
-		port,
-		req.Data.Attributes.Variables,
-		enabled,
-	)
+	var host *models.AnsibleInventoryHost
+	if !h.handWriteInTurn(c, inventoryID, func(ctx context.Context) {
+		host, err = h.inventoryService.CreateHost(
+			ctx,
+			inventoryID,
+			req.Data.Attributes.Name,
+			req.Data.Attributes.Description,
+			req.Data.Attributes.Hostname,
+			port,
+			req.Data.Attributes.Variables,
+			enabled,
+		)
+	}) {
+		return
+	}
 	if err != nil {
 		writeInventoryWriteError(c, err, "Host not found")
 		return
@@ -277,7 +284,8 @@ func (h *HostHandler) Update(c *gin.Context) {
 		return
 	}
 
-	if _, ok := h.authorizeHost(c, id, true); !ok {
+	before, ok := h.authorizeHost(c, id, true)
+	if !ok {
 		return
 	}
 
@@ -306,17 +314,23 @@ func (h *HostHandler) Update(c *gin.Context) {
 		}
 	}
 
-	host, err := h.inventoryService.UpdateHost(
-		c.Request.Context(),
-		id,
-		req.Data.Attributes.Name,
-		req.Data.Attributes.Description,
-		req.Data.Attributes.Hostname,
-		port,
-		req.Data.Attributes.Variables,
-		req.Data.Attributes.Enabled,
-		clearPort,
-	)
+	var host *models.AnsibleInventoryHost
+	inventories := h.inventoryService.WithBuildCheck(buildCheck(c, h.authService, h.rbacService))
+	if !h.handWriteInTurn(c, before.InventoryID, func(ctx context.Context) {
+		host, err = inventories.UpdateHost(
+			ctx,
+			id,
+			req.Data.Attributes.Name,
+			req.Data.Attributes.Description,
+			req.Data.Attributes.Hostname,
+			port,
+			req.Data.Attributes.Variables,
+			req.Data.Attributes.Enabled,
+			clearPort,
+		)
+	}) {
+		return
+	}
 	if err != nil {
 		writeInventoryWriteError(c, err, "Host not found")
 		return
@@ -335,11 +349,18 @@ func (h *HostHandler) Delete(c *gin.Context) {
 		return
 	}
 
-	if _, ok := h.authorizeHost(c, id, true); !ok {
+	host, ok := h.authorizeHost(c, id, true)
+	if !ok {
 		return
 	}
 
-	if err := h.inventoryService.DeleteHost(c.Request.Context(), id); err != nil {
+	inventories := h.inventoryService.WithBuildCheck(buildCheck(c, h.authService, h.rbacService))
+	if !h.handWriteInTurn(c, host.InventoryID, func(ctx context.Context) {
+		err = inventories.DeleteHost(ctx, id)
+	}) {
+		return
+	}
+	if err != nil {
 		writeInventoryWriteError(c, err, "Host not found")
 		return
 	}
@@ -364,11 +385,15 @@ func (h *HostHandler) AddToGroup(c *gin.Context) {
 		return
 	}
 
-	if !h.authorizeHostGroup(c, hostID, groupID) {
+	inventoryID, ok := h.authorizeHostGroup(c, hostID, groupID)
+	if !ok {
 		return
 	}
 
-	if err := h.inventoryService.AddHostToGroup(c.Request.Context(), hostID, groupID); err != nil {
+	if !h.handWriteInTurn(c, inventoryID, func(ctx context.Context) { err = h.inventoryService.AddHostToGroup(ctx, hostID, groupID) }) {
+		return
+	}
+	if err != nil {
 		writeHostGroupError(c, err)
 		return
 	}
@@ -393,11 +418,18 @@ func (h *HostHandler) RemoveFromGroup(c *gin.Context) {
 		return
 	}
 
-	if !h.authorizeHostGroup(c, hostID, groupID) {
+	inventoryID, ok := h.authorizeHostGroup(c, hostID, groupID)
+	if !ok {
 		return
 	}
 
-	if err := h.inventoryService.RemoveHostFromGroup(c.Request.Context(), hostID, groupID); err != nil {
+	inventories := h.inventoryService.WithBuildCheck(buildCheck(c, h.authService, h.rbacService))
+	if !h.handWriteInTurn(c, inventoryID, func(ctx context.Context) {
+		err = inventories.RemoveHostFromGroup(ctx, hostID, groupID)
+	}) {
+		return
+	}
+	if err != nil {
 		writeHostGroupError(c, err)
 		return
 	}
@@ -410,18 +442,22 @@ func (h *HostHandler) RemoveFromGroup(c *gin.Context) {
 // inventory. Authorizing the host alone let a caller with write on their own host
 // inject it into (or remove it from) another tenant's group by naming that
 // group's UUID. A group outside the host's inventory answers 404 exactly like a
-// missing group, so the endpoint is not an existence oracle for foreign groups.
-func (h *HostHandler) authorizeHostGroup(c *gin.Context, hostID, groupID uuid.UUID) bool {
+// missing group, so the endpoint is not an existence oracle for foreign groups. It returns the inventory.
+func (h *HostHandler) authorizeHostGroup(c *gin.Context, hostID, groupID uuid.UUID) (uuid.UUID, bool) {
 	host, ok := h.authorizeHost(c, hostID, true)
 	if !ok {
-		return false
+		return uuid.Nil, false
 	}
 	group, err := h.inventoryService.GetGroup(c.Request.Context(), groupID)
-	if err != nil || group.InventoryID != host.InventoryID {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Group not found")
-		return false
+	if err != nil {
+		jsonapi.WriteLookupError(c, err, "Group not found")
+		return uuid.Nil, false
 	}
-	return true
+	if group.InventoryID != host.InventoryID {
+		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Group not found")
+		return uuid.Nil, false
+	}
+	return host.InventoryID, true
 }
 
 // writeInventoryRefusal answers a write the inventory service refused because of what its
@@ -469,6 +505,8 @@ func writeInventoryWriteError(c *gin.Context, err error, notFound string) {
 	switch {
 	case writeInventoryRefusal(c, err):
 	case writeVariablesNotStorable(c, err):
+	case errors.Is(err, errConstructedInputs):
+		jsonapi.WriteError(c, http.StatusForbidden, "Forbidden", constructedInputsForbidden)
 	case errors.Is(err, repository.ErrInventoryBusy):
 		// The code tells a client this 409 is the one to retry (R-5 F-09).
 		jsonapi.WriteCodedError(c, http.StatusConflict, CodeInventoryBusy, jsonapi.TitleConflict, repository.ErrInventoryBusy.Error())

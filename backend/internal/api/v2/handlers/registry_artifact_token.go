@@ -42,7 +42,12 @@ func SetArtifactTokenSigningKeys(keys crypto.SigningKeys) { artifactTokenKeys = 
 // version's stored row: a version that is deleted and published again at the same address is
 // another publication, which a token issued for the first does not open.
 func artifactScope(namespace, name, version string, publication uuid.UUID) string {
-	return fmt.Sprintf("provider/%s/%s/%s/%s", namespace, name, version, publication)
+	return artifactAddress(namespace, name, version) + "/" + publication.String()
+}
+
+// artifactAddress is the part of artifactScope that every publication of the version shares.
+func artifactAddress(namespace, name, version string) string {
+	return fmt.Sprintf("provider/%s/%s/%s", namespace, name, version)
 }
 
 // mintArtifactToken returns a version-scoped, expiring capability token, or "" if signing is disabled.
@@ -61,27 +66,41 @@ func mintArtifactTokenAt(scope string, issuedAt time.Time) string {
 
 // verifyArtifactToken reports whether token is a valid, unexpired capability token for scope.
 func verifyArtifactToken(token, scope string) bool {
+	signed, ok := signedArtifactScope(token)
+	return ok && signed == scope
+}
+
+// artifactTokenNames reports whether token is a valid, unexpired capability token for a publication of the
+// address, whichever one it is. It opens nothing by itself: it tells the holder of a signed link, who sends
+// no other credential, that the publication could not be looked up.
+func artifactTokenNames(token, address string) bool {
+	signed, ok := signedArtifactScope(token)
+	return ok && strings.HasPrefix(signed, address+"/")
+}
+
+// signedArtifactScope returns the scope a valid, unexpired capability token was issued for.
+func signedArtifactScope(token string) (string, bool) {
 	b64, sig, ok := strings.Cut(token, ".")
 	if !ok {
-		return false
+		return "", false
 	}
 	payloadBytes, err := base64.RawURLEncoding.DecodeString(b64)
 	if err != nil {
-		return false
+		return "", false
 	}
 	payload := string(payloadBytes)
 	if !artifactTokenKeys.Verify(payload, sig) {
-		return false
+		return "", false
 	}
 	// payload = "<scope>:<exp>"; the scope (namespace/name/version) carries no colon, so the last
 	// colon separates the expiry.
 	idx := strings.LastIndex(payload, ":")
-	if idx < 0 || payload[:idx] != scope {
-		return false
+	if idx < 0 {
+		return "", false
 	}
 	exp, err := strconv.ParseInt(payload[idx+1:], 10, 64)
 	if err != nil || time.Now().Unix() > exp {
-		return false
+		return "", false
 	}
-	return true
+	return payload[:idx], true
 }

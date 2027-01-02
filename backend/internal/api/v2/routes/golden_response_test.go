@@ -1904,7 +1904,7 @@ func (h *goldenHarness) captureWith(t *testing.T, router http.Handler, method, r
 	return h.captureWithQuery(t, router, method, routePath, overrides, goldenQueries[method+" "+routePath])
 }
 
-func (h *goldenHarness) captureWithQuery(t *testing.T, router http.Handler, method, routePath string, overrides map[string]string, query string) goldenFixture {
+func (h *goldenHarness) goldenTarget(t *testing.T, routePath string, overrides map[string]string, query string) string {
 	t.Helper()
 	resolve := func(p string) string {
 		segs := strings.Split(p, "/")
@@ -1912,7 +1912,7 @@ func (h *goldenHarness) captureWithQuery(t *testing.T, router http.Handler, meth
 			if named, ok := overrides[strings.TrimPrefix(seg, ":")]; ok && strings.HasPrefix(seg, ":") {
 				v, found := h.named[named]
 				if !found {
-					t.Fatalf("%s %s: no seeded %s for :%s", method, routePath, named, strings.TrimPrefix(seg, ":"))
+					t.Fatalf("%s: no seeded %s for :%s", routePath, named, strings.TrimPrefix(seg, ":"))
 				}
 				segs[i] = v
 			}
@@ -1926,6 +1926,12 @@ func (h *goldenHarness) captureWithQuery(t *testing.T, router http.Handler, meth
 		})
 		target += "?" + query
 	}
+	return target
+}
+
+func (h *goldenHarness) captureWithQuery(t *testing.T, router http.Handler, method, routePath string, overrides map[string]string, query string) goldenFixture {
+	t.Helper()
+	target := h.goldenTarget(t, routePath, overrides, query)
 	req := httptest.NewRequest(method, target, nil)
 	req.Header.Set("Authorization", "Bearer "+h.token)
 	req.Header.Set("Content-Type", "application/vnd.api+json")

@@ -21,6 +21,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	goversion "github.com/hashicorp/go-version"
 	"github.com/michielvha/logger"
 	"github.com/michielvha/stackweaver/backend/internal/api/v2/jsonapi"
 	"github.com/michielvha/stackweaver/backend/internal/api/v2/snapshotbudget"
@@ -365,7 +366,14 @@ func (h *RunnerAgentHandler) ansibleCacheDescriptor(ctx context.Context, job *mo
 		case r.Pinned():
 			q = q.Where("name = ? AND version = ?", r.Name, strings.TrimPrefix(r.Version, "="))
 		default:
-			q = q.Where("name = ?", r.Name)
+			var found []models.CacheEntry
+			if err := q.Where("name = ?", r.Name).Order("created_at DESC").Find(&found).Error; err != nil {
+				return
+			}
+			if e, ok := newestVersion(found, r.Version); ok {
+				entries = append(entries, e)
+			}
+			return
 		}
 		var e models.CacheEntry
 		if err := q.Order("created_at DESC").First(&e).Error; err == nil {
@@ -379,6 +387,40 @@ func (h *RunnerAgentHandler) ansibleCacheDescriptor(ctx context.Context, job *mo
 		add(runnercontract.CacheKindRole, r)
 	}
 	return descriptor(org, *pool, job.ID.String(), entries)
+}
+
+// newestVersion is the entry of the highest version that constraint allows. A release comes before any
+// prerelease, and both before a version that is no number, such as a role's branch; of those the first
+// counts. A constraint this does not read allows every version: ansible-galaxy has the last word.
+func newestVersion(entries []models.CacheEntry, constraint string) (models.CacheEntry, bool) {
+	allowed, err := goversion.NewConstraint(strings.ReplaceAll(constraint, "==", "="))
+	if err != nil {
+		allowed = nil
+	}
+	var newest models.CacheEntry
+	var newestVersion *goversion.Version
+	found := false
+	for _, e := range entries {
+		number, _, _ := strings.Cut(e.Version, "@") // a role's version carries its commit
+		v, err := goversion.NewVersion(number)
+		if err != nil {
+			v = nil
+		}
+		if allowed != nil && (v == nil || !allowed.Check(v)) {
+			continue
+		}
+		if !found || v != nil && (newestVersion == nil || newerVersion(v, newestVersion)) {
+			newest, newestVersion, found = e, v, true
+		}
+	}
+	return newest, found
+}
+
+func newerVersion(a, b *goversion.Version) bool {
+	if release := a.Prerelease() == ""; release != (b.Prerelease() == "") {
+		return release
+	}
+	return a.GreaterThan(b)
 }
 
 func escapeLike(s string) string {

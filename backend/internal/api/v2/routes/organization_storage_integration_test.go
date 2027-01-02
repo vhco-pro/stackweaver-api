@@ -90,7 +90,7 @@ func TestOrganizationStorage_Readers(t *testing.T) {
 		{"member session", path, "", f.sessions["member"], 200},
 		{"member user token", path, f.tokens["member-user"], nil, 200},
 		{"organization token", path, f.tokens["organization"], nil, 200},
-		{"nonmember session", path, "", f.sessions["outsider"], 403},
+		{"nonmember session", path, "", f.sessions["outsider"], 404},
 		{"other organization", storagePath(f.orgB.Name), f.tokens["organization"], nil, 404},
 		{"team token", path, f.tokens["team"], nil, 403},
 		{"team scoped", path, teamScoped, nil, 403},
@@ -108,7 +108,7 @@ func TestOrganizationStorage_Readers(t *testing.T) {
 				require.Equal(t, false, attrs["over-quota"])
 				require.Equal(t, false, attrs["complete"])
 			} else if tc.want == http.StatusNotFound {
-				require.Contains(t, strings.ToLower(rec.Body.String()), "resource not found")
+				require.Contains(t, strings.ToLower(rec.Body.String()), "not found")
 			}
 		})
 	}

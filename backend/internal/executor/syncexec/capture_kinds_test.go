@@ -211,7 +211,7 @@ func TestCapture_LFSPointers(t *testing.T) {
 	a.commit("org/main", map[string]string{"site.yml": "- hosts: all\n", "a.bin": lfsPointer}, nil)
 	child := a.commit("org/shared", map[string]string{".gitattributes": attributes, "c.bin": lfsPointer}, nil)
 	a.commit("org/main", map[string]string{
-		".gitattributes": attributes, "b.bin": lfsPointer, "version.bin": strings.SplitAfter(lfsPointer, "\n")[0],
+		".gitattributes": attributes, "b.bin": lfsPointer, "crlf.bin": strings.ReplaceAll(lfsPointer, "\n", "\r\n"), "version.bin": strings.SplitAfter(lfsPointer, "\n")[0],
 		"long.bin": lfsPointer + strings.Repeat("x", 1<<10), "quoted.md": "An example:\n" + lfsPointer,
 		".gitmodules": gitmodules(map[string]string{"files/shared": "../shared.git"}),
 	}, map[string]string{"files/shared": child})
@@ -228,12 +228,12 @@ func TestCapture_LFSPointers(t *testing.T) {
 					t.Errorf("%s reads %q, want the pointer", name, files[name])
 				}
 			}
-			const notice = "3 files are Git LFS pointers. LFS content is not fetched: jobs and runs see the pointer files."
+			const notice = "4 files are Git LFS pointers. LFS content is not fetched: jobs and runs see the pointer files."
 			if got := strings.Count(f.output.String(), notice); got != 1 {
 				t.Errorf("the notice appears %d times:\n%s", got, f.output.String())
 			}
-			if f.manifest == nil || f.manifest.LFSPointerCount != 3 {
-				t.Errorf("the manifest is %+v, want 3 pointers", f.manifest)
+			if f.manifest == nil || f.manifest.LFSPointerCount != 4 {
+				t.Errorf("the manifest is %+v, want 4 pointers", f.manifest)
 			}
 		})
 	}

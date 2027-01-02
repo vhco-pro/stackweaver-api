@@ -3117,7 +3117,7 @@ func TestSignIn_AMalformedAnswerStaysOutOfTheLog(t *testing.T) {
 	if _, _, err := proxy.exchangeCode(t.Context(), "code", "verifier"); err == nil || err.Error() != "exchanging the code: request failed" {
 		t.Errorf("token exchange: %v", err)
 	}
-	if _, err := proxy.getBackchannelVerifier().getKeys(t.Context(), true); err == nil || err.Error() != "sending the request: request failed" {
+	if _, err := proxy.getBackchannelVerifier().getKeys(t.Context()); err == nil || err.Error() != "sending the request: request failed" {
 		t.Errorf("reading the keys: %v", err)
 	}
 }

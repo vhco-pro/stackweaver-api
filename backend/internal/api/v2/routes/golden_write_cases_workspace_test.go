@@ -388,7 +388,7 @@ func workspaceSeededTeamAccess(t *testing.T, w *writeRun) (workspaceID, accessID
 func init() {
 	registerWriteCases(
 		writeCase{
-			// Custom access: every permission is then required, and `access` reads "custom".
+			// Custom access: omitted permissions take their defaults.
 			route: "POST /api/v2/team-workspaces",
 			prepare: func(t *testing.T, w *writeRun) *http.Request {
 				return w.jsonRequest(t, http.MethodPost, "/api/v2/team-workspaces", related(related(

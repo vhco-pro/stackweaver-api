@@ -181,6 +181,9 @@ func TestUsageSummary_UnchangedByDeletes(t *testing.T) {
 			}
 		}},
 		{"job-retention", func(t *testing.T, f *usageDeleteFixture) func() {
+			if err := db.Model(&f.org).Update("ansible_job_retention_days", 2).Error; err != nil {
+				t.Fatal(err)
+			}
 			inv := f.inventory(t)
 			job := f.finishedJob(t, inv.ID, nil)
 			control := f.finishedJob(t, inv.ID, nil)

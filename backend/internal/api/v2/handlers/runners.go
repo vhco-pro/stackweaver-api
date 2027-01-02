@@ -97,12 +97,11 @@ func (h *RunnerHandlerV2) List(c *gin.Context) {
 		Sort:  c.Query("sort"),
 	}
 
-	if poolIDStr := c.Query("filter[agent_pool_id]"); poolIDStr != "" {
-		poolID, err := uuid.Parse(poolIDStr)
-		if err == nil {
-			opts.AgentPoolID = &poolID
-		}
+	poolID, ok := jsonapi.OptionalUUIDFilter(c, "filter[agent_pool_id]", c.Query("filter[agent_pool_id]"))
+	if !ok {
+		return
 	}
+	opts.AgentPoolID = poolID
 	if status := c.Query("filter[status]"); status != "" {
 		opts.Status = status
 	}

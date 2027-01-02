@@ -266,7 +266,7 @@ func (h *VCSAppInstallationHandlerV2) authorizeConnecting(c *gin.Context, orgID 
 func (h *VCSAppInstallationHandlerV2) AuthorizeInstallation(c *gin.Context) {
 	org, err := h.orgRepo.GetByName(c.Param("name"))
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 	// The state issued below is what the completion accepts, so this read issues the means to a
@@ -318,7 +318,7 @@ func (h *VCSAppInstallationHandlerV2) InitiateInstallation(c *gin.Context) {
 	// Verify organization exists
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -392,7 +392,7 @@ type GitHubAvailableInstallationsMeta struct {
 func (h *VCSAppInstallationHandlerV2) ListAvailableInstallations(c *gin.Context) {
 	org, err := h.orgRepo.GetByName(c.Param("name"))
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 	if !h.authorizeConnecting(c, org.ID) {
@@ -470,7 +470,7 @@ func (h *VCSAppInstallationHandlerV2) InitiateAzureDevOpsInstallation(c *gin.Con
 
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -522,7 +522,7 @@ func (h *VCSAppInstallationHandlerV2) CreateConnectionFromInstallation(c *gin.Co
 	// Get organization
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 

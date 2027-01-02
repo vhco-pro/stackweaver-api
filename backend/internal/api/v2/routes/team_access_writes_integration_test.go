@@ -486,3 +486,64 @@ func TestTeamAccess_CreateAfterTeamDelete(t *testing.T) {
 		})
 	}
 }
+
+// The tfe provider leaves a false boolean out of the request, and TFE documents false as the default.
+func TestTeamAccess_MissingBooleansMeanFalse(t *testing.T) {
+	f := setupTeamAccessRoutes(t)
+	target := f.targets()[0]
+	create := func(t *testing.T, more map[string]any) *httptest.ResponseRecorder {
+		t.Helper()
+		team := &models.Team{OrganizationID: f.org.ID, Name: "custom-" + uuid.NewString()[:8], Visibility: "organization"}
+		seedTFEReadRow(t, f.db, team)
+		t.Cleanup(func() {
+			require.NoError(t, f.db.Table(target.table).Where("team_id = ?", team.ID).Delete(nil).Error)
+		})
+		attributes := map[string]any{"access": "custom", "runs": "apply", "variables": "none", "state-versions": "none", "sentinel-mocks": "none"}
+		for key, value := range more {
+			attributes[key] = value
+		}
+		body := target.createBody(team.ID)
+		body["data"].(map[string]any)["attributes"] = attributes
+		return f.harness.do(t, f.token, http.MethodPost, "/api/v2/"+target.kind, body)
+	}
+	for _, tt := range []struct {
+		name              string
+		sent              map[string]any
+		locking, runTasks bool
+	}{
+		{name: "both missing"},
+		{name: "run-tasks missing", sent: map[string]any{"workspace-locking": true}, locking: true},
+		{name: "workspace-locking missing", sent: map[string]any{"run-tasks": true}, runTasks: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := create(t, tt.sent)
+			require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+			var created struct {
+				Data struct {
+					ID         string
+					Attributes struct {
+						Access string
+						// go-tfe reads the permissions here, beside access.
+						Runs             string
+						Variables        string
+						StateVersions    string `json:"state-versions"`
+						SentinelMocks    string `json:"sentinel-mocks"`
+						WorkspaceLocking *bool  `json:"workspace-locking"`
+						RunTasks         *bool  `json:"run-tasks"`
+					}
+				}
+			}
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
+			got := created.Data.Attributes
+			require.Equal(t, "custom", got.Access)
+			require.Equal(t, []string{"apply", "none", "none", "none"}, []string{got.Runs, got.Variables, got.StateVersions, got.SentinelMocks})
+			require.Equal(t, new(tt.locking), got.WorkspaceLocking)
+			require.Equal(t, new(tt.runTasks), got.RunTasks)
+
+			var stored models.TeamWorkspaceAccess
+			require.NoError(t, f.db.First(&stored, "id = ?", created.Data.ID).Error)
+			require.Equal(t, new(tt.locking), stored.WorkspaceLocking)
+			require.Equal(t, new(tt.runTasks), stored.RunTasks)
+		})
+	}
+}

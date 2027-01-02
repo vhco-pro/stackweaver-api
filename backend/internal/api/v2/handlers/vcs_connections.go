@@ -16,6 +16,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/michielvha/logger"
 	"github.com/michielvha/stackweaver/backend/internal/api/keyqueue"
 	"github.com/michielvha/stackweaver/backend/internal/api/pagination"
 	"github.com/michielvha/stackweaver/backend/internal/api/v2/apierror"
@@ -23,6 +24,7 @@ import (
 	"github.com/michielvha/stackweaver/backend/internal/services/ansiblefiles"
 	"github.com/michielvha/stackweaver/backend/internal/services/audit"
 	"github.com/michielvha/stackweaver/backend/internal/services/auth"
+	"github.com/michielvha/stackweaver/backend/internal/services/failure"
 	"github.com/michielvha/stackweaver/backend/internal/services/rbac"
 	coreaudit "github.com/michielvha/stackweaver/core/audit"
 	"github.com/michielvha/stackweaver/core/models"
@@ -149,11 +151,16 @@ func (h *VCSConnectionHandlerV2) List(c *gin.Context) {
 
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
-	audience, ok := h.vcsAudience(c, org.ID, "Organization not found")
+	user, err := h.authService.GetUserFromContext(c)
+	if err != nil {
+		jsonapi.WriteError(c, http.StatusUnauthorized, "Unauthorized", "Authentication required")
+		return
+	}
+	audience, ok := h.vcsAudience(c, user.ID, org.ID, "Organization not found", false)
 	if !ok {
 		return
 	}
@@ -216,7 +223,7 @@ func (h *VCSConnectionHandlerV2) Create(c *gin.Context) {
 
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -477,19 +484,6 @@ const manageVCSSettingsRefusal = "You do not have permission to manage VCS conne
 // Writes the JSON:API error and returns false when unauthorized - 401 (no auth),
 // 403 (not a member). JWT/browser identities bypass the org-resolution wall, so
 // this per-handler check is the only defense for them.
-func (h *VCSConnectionHandlerV2) requireOrgMembership(c *gin.Context, orgID uuid.UUID, missing string) bool {
-	user, err := h.authService.GetUserFromContext(c)
-	if err != nil {
-		jsonapi.WriteError(c, http.StatusUnauthorized, "Unauthorized", "Authentication required")
-		return false
-	}
-	inOrg, err := h.rbacService.UserInOrg(c.Request.Context(), user.ID, orgID)
-	if err != nil || !inOrg {
-		apierror.RefuseInOrganization(c, h.rbacService, user.ID, orgID, "You must be a member of this organization (via team membership)", missing)
-		return false
-	}
-	return true
-}
 
 type vcsConnectionAudience struct {
 	manages  bool
@@ -502,23 +496,37 @@ func (a vcsConnectionAudience) sees(conn *models.VCSConnection) bool {
 	})
 }
 
-func (h *VCSConnectionHandlerV2) vcsAudience(c *gin.Context, orgID uuid.UUID, missing string) (vcsConnectionAudience, bool) {
-	if !h.requireOrgMembership(c, orgID, missing) {
-		return vcsConnectionAudience{}, false
-	}
-	user, _ := h.authService.GetUserFromContext(c)
+func (h *VCSConnectionHandlerV2) vcsAudience(c *gin.Context, userID, orgID uuid.UUID, missing string, concealFailure bool) (vcsConnectionAudience, bool) {
 	ctx := c.Request.Context()
-	manages, err := h.rbacService.CheckOrgManageVCSSettings(ctx, user.ID, orgID)
+	inOrg, err := h.rbacService.UserInOrg(ctx, userID, orgID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusInternalServerError, "Internal Server Error", "Checking VCS permissions")
+		writeVCSAudienceError(c, err, missing, concealFailure)
 		return vcsConnectionAudience{}, false
 	}
-	projects, err := h.rbacService.ProjectReadScope(ctx, user.ID, orgID)
+	if !inOrg {
+		apierror.RefuseInOrganization(c, h.rbacService, userID, orgID, "You must be a member of this organization (via team membership)", missing)
+		return vcsConnectionAudience{}, false
+	}
+	manages, err := h.rbacService.CheckOrgManageVCSSettings(ctx, userID, orgID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusInternalServerError, "Internal Server Error", "Checking project permissions")
+		writeVCSAudienceError(c, err, missing, concealFailure)
+		return vcsConnectionAudience{}, false
+	}
+	projects, err := h.rbacService.ProjectReadScope(ctx, userID, orgID)
+	if err != nil {
+		writeVCSAudienceError(c, err, missing, concealFailure)
 		return vcsConnectionAudience{}, false
 	}
 	return vcsConnectionAudience{manages: manages, projects: projects}, true
+}
+
+func writeVCSAudienceError(c *gin.Context, err error, missing string, conceal bool) {
+	if conceal {
+		logger.Warnf("checking VCS connection visibility: %s", failure.Class(err))
+		jsonapi.WriteError(c, http.StatusNotFound, jsonapi.TitleNotFound, missing)
+		return
+	}
+	jsonapi.WriteLookupError(c, err, missing)
 }
 
 // readableConnection resolves a connection only when the caller can see it.
@@ -528,19 +536,30 @@ func (h *VCSConnectionHandlerV2) readableConnection(c *gin.Context) (*models.VCS
 		jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "Invalid VCS connection ID")
 		return nil, vcsConnectionAudience{}
 	}
+	user, err := h.authService.GetUserFromContext(c)
+	if err != nil {
+		jsonapi.WriteError(c, http.StatusUnauthorized, "Unauthorized", "Authentication required")
+		return nil, vcsConnectionAudience{}
+	}
 	const missing = "VCS connection not found"
 	orgID, err := h.vcsConnectionRepo.OrganizationID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", missing)
+		jsonapi.WriteLookupError(c, err, missing)
 		return nil, vcsConnectionAudience{}
 	}
-	audience, ok := h.vcsAudience(c, orgID, missing)
+	audience, ok := h.vcsAudience(c, user.ID, orgID, missing, true)
 	if !ok {
 		return nil, vcsConnectionAudience{}
 	}
-	conn, err := h.vcsConnectionRepo.GetInOrganizationWithHealth(c.Request.Context(), id, orgID)
-	if err != nil || !audience.sees(conn) {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", missing)
+	ctx := c.Request.Context()
+	var conn *models.VCSConnection
+	if audience.manages {
+		conn, err = h.vcsConnectionRepo.GetInOrganizationWithHealth(ctx, id, orgID)
+	} else {
+		conn, err = h.vcsConnectionRepo.GetReadableWithHealth(ctx, id, audience.projects)
+	}
+	if err != nil {
+		jsonapi.WriteLookupError(c, err, missing)
 		return nil, vcsConnectionAudience{}
 	}
 	return conn, audience
@@ -822,8 +841,16 @@ func (h *VCSConnectionHandlerV2) GetFileContent(c *gin.Context) {
 
 	content, err := provider.GetFileContent(c.Request.Context(), connection, owner, repo, path, ref)
 	if err != nil {
-		if !apierror.WriteVCSRefusal(c, err) {
-			jsonapi.WriteError(c, http.StatusNotFound, "Not Found", fmt.Sprintf("getting file content: %v", err))
+		switch {
+		case apierror.WriteVCSRefusal(c, err):
+		case errors.Is(err, vcs.ErrFileNotFound):
+			jsonapi.WriteError(c, http.StatusNotFound, jsonapi.TitleNotFound, "File not found")
+		case errors.Is(err, vcs.ErrRepositoryUnreadable):
+			// A retry gets the same refusal, so the answer carries what the provider asks for.
+			jsonapi.WriteError(c, http.StatusForbidden, "Forbidden", err.Error())
+		default:
+			logger.Warnf("getting VCS file content: %s", failure.Class(err))
+			jsonapi.WriteError(c, http.StatusServiceUnavailable, "Service Unavailable", "The VCS provider could not load the file. Try again.")
 		}
 		return
 	}

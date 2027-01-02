@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"net/url"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"slices"
@@ -282,6 +283,20 @@ func (w *recordWriter) Write(p []byte) (int, error) {
 		w.each(string(w.rest[:i]))
 		w.rest = w.rest[i+1:]
 	}
+}
+
+// onNoBranch reports whether the clone in dir has HEAD on no branch: git clones a tag so, when no branch
+// has the name. It reads HEAD itself, because a ref of the repository may be called HEAD too.
+func (c *cloner) onNoBranch(ctx context.Context, dir string) (bool, error) {
+	_, err := c.localGit(ctx, dir, "symbolic-ref", "--quiet", "HEAD")
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("reading the captured branch: %w", err)
+	}
+	return false, nil
 }
 
 // localGit runs one git command on the clone in dir and returns its output.

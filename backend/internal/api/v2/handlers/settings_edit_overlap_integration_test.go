@@ -25,6 +25,7 @@ import (
 	"github.com/michielvha/stackweaver/core/dbtest"
 	"github.com/michielvha/stackweaver/core/models"
 	"github.com/michielvha/stackweaver/core/repository"
+	"gorm.io/gorm"
 )
 
 // editOverlap is a request that reads a row while another edit of it, meanwhile, is not committed
@@ -134,11 +135,20 @@ func TestEditOverlap_Teams(t *testing.T) {
 				want: "NOT manage_workspaces AND manage_policies AND NOT manage_modules",
 			}.run(t, f, router)
 		})
+		t.Run("paired project and workspace edits "+route, func(t *testing.T) {
+			team := newTeam(t)
+			editOverlap{
+				table: "team_organization_accesses", id: access(t, team), meanwhile: "read_workspaces = true",
+				path: path(team), typ: "teams", data: `"attributes":{"organization-access":{"read-projects":true}}`,
+				want: "read_workspaces AND NOT read_projects", conflict: true,
+			}.run(t, f, router)
+		})
 		for _, tc := range []struct{ name, meanwhile, access, want string }{
 			{"organization access revocation", "manage_organization_access = false", `"manage-teams":true`, "NOT manage_organization_access AND NOT manage_teams"},
 			{"team management revocation", "manage_membership = true", `"manage-organization-access":false,"manage-teams":false,"manage-membership":false`, "manage_organization_access AND NOT manage_teams AND manage_membership"},
 			{"project management revocation", "manage_projects = false", `"read-projects":true`, "NOT manage_projects AND NOT read_projects"},
-			{"workspace management revocation", "manage_workspaces = false", `"read-workspaces":true`, "NOT manage_workspaces AND NOT read_workspaces"},
+			// Revoking workspace management also drops the project grant it supports.
+			{"workspace management revocation", "manage_workspaces = false, manage_projects = false", `"read-workspaces":true`, "NOT manage_workspaces AND NOT manage_projects AND NOT read_workspaces"},
 		} {
 			t.Run(tc.name+" "+route, func(t *testing.T) {
 				team := newTeam(t)
@@ -168,6 +178,43 @@ func TestEditOverlap_Teams(t *testing.T) {
 				attr: "visibility", wantAttr: "secret",
 			}.run(t, f, router)
 		})
+		// The caller's own right is judged after the wait, not as it was when the request arrived.
+		for _, tc := range []struct{ name, attributes string }{
+			{"organization access", `"organization-access":{"manage-policies":true}`},
+			{"the team", `"description":"edited"`},
+		} {
+			t.Run("a caller who loses the right while waiting does not change "+tc.name+" "+route, func(t *testing.T) {
+				team, own := newTeam(t), newTeam(t)
+				caller := &models.User{ID: uuid.New(), ZitadelSubject: uuid.NewString(), Email: uuid.NewString() + "@test.local"}
+				f.seedRow(t, caller, caller.ID)
+				member := &models.OrganizationMember{ID: uuid.New(), OrganizationID: org.ID, UserID: caller.ID}
+				f.seedRow(t, member, member.ID)
+				inOwn := &models.TeamMember{ID: uuid.New(), TeamID: own.ID, UserID: caller.ID}
+				f.seedRow(t, inOwn, inOwn.ID)
+				right := &models.TeamOrganizationAccess{ID: uuid.New(), TeamID: own.ID, ManageOrganizationAccess: true}
+				f.seedRow(t, right, right.ID)
+				t.Cleanup(func() { f.db.Where("team_id = ?", team.ID).Delete(&models.TeamOrganizationAccess{}) })
+
+				var code int
+				var body []byte
+				dbtest.HoldTransaction(t, f.db, func(tx *gorm.DB) error {
+					if err := tx.Exec("UPDATE teams SET updated_at = now() WHERE id = ?", team.ID).Error; err != nil {
+						return err
+					}
+					return tx.Exec("UPDATE team_organization_accesses SET manage_organization_access = false WHERE id = ?", right.ID).Error
+				}).CommitBehind(t, f.db, func() {
+					code, body = storedAsSentCall(t, router, http.MethodPatch, path(team), caller.ID, `{"data":{"type":"teams","attributes":{`+tc.attributes+`}}}`)
+				})
+				if code != http.StatusForbidden {
+					t.Errorf("PATCH = %d (%s), want 403", code, body)
+				}
+				var changed int64
+				if err := f.db.Raw(`SELECT (SELECT count(*) FROM teams WHERE id = ? AND description = 'edited')
+					+ (SELECT count(*) FROM team_organization_accesses WHERE team_id = ? AND manage_policies)`, team.ID, team.ID).Scan(&changed).Error; err != nil || changed != 0 {
+					t.Errorf("the refused edit was stored: %d rows, %v", changed, err)
+				}
+			})
+		}
 		t.Run("a team without organization access gets one "+route, func(t *testing.T) {
 			team := newTeam(t)
 			t.Cleanup(func() { f.db.Where("team_id = ?", team.ID).Delete(&models.TeamOrganizationAccess{}) })

@@ -28,6 +28,7 @@ type AdHocHandler struct {
 	jobService    *ansible.JobService
 	authService   *auth.Service
 	rbacService   *rbac.Service
+	inventoryQueue
 }
 
 // NewAdHocHandler creates an ad hoc command handler.
@@ -133,7 +134,7 @@ func (h *AdHocHandler) RunCommand(c *gin.Context) {
 
 	inventory, err := h.inventoryRepo.GetByID(inventoryID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Inventory not found")
+		jsonapi.WriteLookupError(c, err, "Inventory not found")
 		return
 	}
 	user, err := h.authService.GetUserFromContext(c)
@@ -254,7 +255,7 @@ func (h *AdHocHandler) RunCommand(c *gin.Context) {
 		forks = *attrs.Forks
 	}
 
-	job, err := h.jobService.LaunchAdHoc(c.Request.Context(), ansible.LaunchAdHocInput{
+	input := ansible.LaunchAdHocInput{
 		ProjectID:     projectID,
 		InventoryID:   inventoryID,
 		Module:        attrs.Module,
@@ -271,7 +272,13 @@ func (h *AdHocHandler) RunCommand(c *gin.Context) {
 		CreatedBy:     &user.ID,
 
 		InventoriesChecked: named,
-	})
+	}
+	var job *models.AnsibleJob
+	// A command ends with its request, in the queue as well: one whose client has gone is not launched.
+	ctx := c.Request.Context()
+	if !h.launchInTurnWhile(ctx, c, inventoryID, func() { job, err = h.jobService.LaunchAdHoc(ctx, input) }) {
+		return
+	}
 	// The service holds the project, the credentials, the pool, the limit, the arguments and the
 	// extra variables to its own rules, since it is what a relaunch goes through too, with no
 	// handler in front of it; launchAccepted answers its refusals. Anything else is logged and
@@ -290,7 +297,7 @@ func (h *AdHocHandler) RunCommand(c *gin.Context) {
 func (h *AdHocHandler) ListModules(c *gin.Context) {
 	org, err := h.orgRepo.GetByName(c.Param("name"))
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 	user, err := h.authService.GetUserFromContext(c)

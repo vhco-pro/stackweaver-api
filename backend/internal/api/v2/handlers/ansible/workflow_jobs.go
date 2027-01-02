@@ -38,7 +38,7 @@ func (h *WorkflowHandler) resolveWorkflowForRun(c *gin.Context, permission rbac.
 func (h *WorkflowHandler) resolveWorkflowByID(c *gin.Context, id uuid.UUID, permission rbac.Permission, missing string) *models.AnsibleWorkflow {
 	workflow, err := h.workflowRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", missing)
+		jsonapi.WriteLookupError(c, err, missing)
 		return nil
 	}
 	user, err := h.authService.GetUserFromContext(c)
@@ -559,7 +559,7 @@ func (h *WorkflowHandler) GetWorkflowJob(c *gin.Context) {
 	}
 	wfJob, err := h.workflowRepo.GetWorkflowJobByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workflow run not found")
+		jsonapi.WriteLookupError(c, err, "Workflow run not found")
 		return
 	}
 	// Permission via the parent workflow.
@@ -577,7 +577,7 @@ func (h *WorkflowHandler) GetWorkflowJob(c *gin.Context) {
 		return
 	}
 	if err := h.keepReadableInventories(c, work.syncs); err != nil {
-		apierror.Internal(c, "Failed to check the inventories of the workflow run", err)
+		jsonapi.WriteLookupError(c, err, "Workflow run not found")
 		return
 	}
 	nodes := make([]jsonapi.Resource[WorkflowNodeJobAttributes], 0, len(wfJob.NodeJobs))
@@ -629,7 +629,7 @@ func (h *WorkflowHandler) resolveRunToControl(c *gin.Context) (*models.AnsibleWo
 	}
 	run, err := h.workflowRepo.GetWorkflowJobByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workflow run not found")
+		jsonapi.WriteLookupError(c, err, "Workflow run not found")
 		return nil, nil
 	}
 	workflow := h.resolveWorkflowByID(c, run.WorkflowID, rbac.PermissionAnsibleJobExecute, "Workflow run not found")
@@ -663,12 +663,12 @@ func (h *WorkflowHandler) decideWorkflowNode(c *gin.Context, approve bool) {
 	}
 	nodeJob, err := h.workflowRepo.GetNodeJobByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workflow node run not found")
+		jsonapi.WriteLookupError(c, err, "Workflow node run not found")
 		return
 	}
 	wfJob, err := h.workflowRepo.GetWorkflowJobByID(nodeJob.WorkflowJobID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workflow run not found")
+		jsonapi.WriteLookupError(c, err, "Workflow run not found")
 		return
 	}
 	// Approving runs jobs, so it requires execute permission on the workflow.

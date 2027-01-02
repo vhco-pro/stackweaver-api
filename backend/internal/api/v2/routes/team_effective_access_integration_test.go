@@ -182,10 +182,14 @@ func captureEffectiveTeamAccess(t *testing.T, h *goldenHarness, path string) gol
 	target := seedTFEReadTarget(t, h.db, h.userID)
 	team := &models.Team{OrganizationID: target.org.ID, Name: "infrastructure", Visibility: "organization"}
 	seedTFEReadRow(t, h.db, team)
+	runReaders := &models.Team{OrganizationID: target.org.ID, Name: "run-readers", Visibility: "organization"}
+	seedTFEReadRow(t, h.db, runReaders)
 	for _, row := range []any{
 		&models.TeamOrganizationAccess{TeamID: team.ID, ReadProjects: true, ReadWorkspaces: true},
 		&models.TeamProjectAccess{TeamID: team.ID, ProjectID: target.project.ID, Access: new("custom"), WorkspaceLocking: new(true)},
 		&models.TeamWorkspaceAccess{TeamID: team.ID, WorkspaceID: target.workspace.ID, RunTasks: new(true)},
+		&models.TeamProjectAccess{TeamID: runReaders.ID, ProjectID: target.project.ID, Access: new("custom"), WorkspaceRuns: new("read")},
+		&models.TeamWorkspaceAccess{TeamID: runReaders.ID, WorkspaceID: target.workspace.ID, Runs: new("read")},
 	} {
 		seedTFEReadRow(t, h.db, row)
 	}

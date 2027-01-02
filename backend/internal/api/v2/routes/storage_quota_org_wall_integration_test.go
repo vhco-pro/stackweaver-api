@@ -26,10 +26,10 @@ func TestStorageQuotaOrgWall(t *testing.T) {
 		token                        string
 		own, foreign                 int
 	}{
-		{"read session", http.MethodGet, "/api/v2/organizations/", "/storage", f.sessions["owner"], "", 200, 403},
+		{"read session", http.MethodGet, "/api/v2/organizations/", "/storage", f.sessions["owner"], "", 200, 404},
 		{"read organization key", http.MethodGet, "/api/v2/organizations/", "/storage", nil, f.tokens["organization"], 200, 404},
 		{"read project key", http.MethodGet, "/api/v2/organizations/", "/storage", nil, projectKey, 403, 404},
-		{"measure session", http.MethodPost, "/api/v2/organizations/", "/storage/actions/measure", f.sessions["owner"], "", 200, 403},
+		{"measure session", http.MethodPost, "/api/v2/organizations/", "/storage/actions/measure", f.sessions["owner"], "", 200, 404},
 		{"measure organization key", http.MethodPost, "/api/v2/organizations/", "/storage/actions/measure", nil, f.tokens["organization"], 403, 404},
 		{"measure project key", http.MethodPost, "/api/v2/organizations/", "/storage/actions/measure", nil, projectKey, 403, 404},
 		{"admin owner's session", http.MethodGet, "/api/v2/admin/organizations/", "/storage", f.sessions["owner"], "", 404, 404},

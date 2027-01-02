@@ -42,8 +42,10 @@ func NormalizeRequest(protocol, host, path string) (Request, error) {
 	if p == "" {
 		return Request{}, errors.New("path is required")
 	}
-	if _, err := models.NormalizeGitPathPrefix(p); err != nil {
+	if normal, err := models.NormalizeGitPathPrefix(p); err != nil {
 		return Request{}, fmt.Errorf("path: %w", err)
+	} else if normal != p {
+		return Request{}, fmt.Errorf("path: %q begins or ends with a space", path)
 	}
 	return Request{Protocol: protocol, Host: dropDefaultPort(protocol, h), Path: p}, nil
 }
@@ -124,6 +126,9 @@ func GitHubRepository(path string) (string, error) {
 	parts := strings.Split(path, "/")
 	if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
 		return "", fmt.Errorf("%q does not name an owner and repository", path)
+	}
+	if strings.Contains(parts[0]+parts[1], " ") {
+		return "", fmt.Errorf("%q has a space, which no GitHub name holds", path)
 	}
 	return parts[0] + "/" + parts[1], nil
 }

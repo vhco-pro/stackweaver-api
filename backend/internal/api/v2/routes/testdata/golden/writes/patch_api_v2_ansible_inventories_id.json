@@ -36,6 +36,12 @@
                   "type": "string",
                   "nullable": true
                 },
+                "expected-variables": {
+                  "type": "object",
+                  "description": "The variables the edit started from, as a read returned them. When the inventory has other variables by now, the request answers 409 and saves nothing, because variables replaces them all. Absent or null compares nothing.",
+                  "nullable": true,
+                  "additionalProperties": true
+                },
                 "identity-binding-id": {
                   "type": "string",
                   "nullable": true

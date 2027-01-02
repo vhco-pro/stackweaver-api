@@ -75,7 +75,13 @@
   "response": {
     "data": {
       "attributes": {
-        "access": "admin"
+        "access": "admin",
+        "run-tasks": true,
+        "runs": "apply",
+        "sentinel-mocks": "read",
+        "state-versions": "write",
+        "variables": "write",
+        "workspace-locking": true
       },
       "id": "\u003cuuid\u003e",
       "links": {

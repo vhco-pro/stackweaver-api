@@ -42,7 +42,7 @@ func (h *RegistryStorageHandler) Show(c *gin.Context) {
 	ctx := c.Request.Context()
 	org, err := h.orgRepo.WithContext(ctx).GetByName(c.Param("name"))
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 	member, err := h.rbacService.UserInOrg(ctx, user.ID, org.ID)

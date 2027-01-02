@@ -116,7 +116,13 @@
   "response": {
     "data": {
       "attributes": {
-        "access": "write"
+        "access": "write",
+        "run-tasks": false,
+        "runs": "apply",
+        "sentinel-mocks": "none",
+        "state-versions": "write",
+        "variables": "write",
+        "workspace-locking": true
       },
       "id": "\u003cuuid\u003e",
       "links": {

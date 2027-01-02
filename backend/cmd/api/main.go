@@ -167,6 +167,9 @@ func main() {
 	if err := checkDeploymentGalaxyServers(); err != nil {
 		logger.Fatalf("Checking deployment Galaxy servers: %v", err)
 	}
+	if err := settings.CheckJobCAFile(os.Getenv, os.ReadFile); err != nil {
+		logger.Errorf("Jobs run without the extra CA certificates: %v", err)
+	}
 
 	config, fromFile, err := loadConfigFile()
 	if err != nil {
@@ -443,41 +446,6 @@ func main() {
 	// and notifications advance whatever the flag says (#924).
 	schedulerEnabled := os.Getenv("ANSIBLE_SCHEDULER_ENABLED") != "false" // Enabled by default
 
-	// Initialize Drift Detection Service for Terraform workspaces
-	var driftDetectionService *terraform.DriftDetectionService
-	driftDetectionEnabled := os.Getenv("TERRAFORM_DRIFT_DETECTION_ENABLED") != "false" // Enabled by default
-
-	if driftDetectionEnabled {
-		workspaceRepo := repository.NewWorkspaceRepository(db)
-		runRepo := repository.NewRunRepository(db)
-		configVersionRepo := repository.NewConfigurationVersionRepository(db)
-
-		driftDetectionService = terraform.NewDriftDetectionService(
-			workspaceRepo,
-			runRepo,
-			configVersionRepo,
-		)
-
-		// Start the drift detection service
-		driftDetectionService.Start()
-		logger.Info("Terraform Drift Detection Service started")
-	} else {
-		logger.Info(`Drift Detection Service disabled (TERRAFORM_DRIFT_DETECTION_ENABLED="false"; unset it or set any other value to re-enable)`)
-	}
-
-	// Initialize and start Runner Monitor Service (marks stale runners as offline)
-	runnerMonitorEnabled := os.Getenv("RUNNER_MONITOR_ENABLED") != "false" // Enabled by default
-	var runnerMonitorService *runner.MonitorService
-	if runnerMonitorEnabled {
-		runnerRepo := repository.NewRunnerRepository(db)
-		runnerMonitorService = runner.NewMonitorService(runnerRepo)
-		runnerMonitorService.SetLostLauncherHandling(repository.NewRunRepository(db), apiKeyService)
-		go runnerMonitorService.Start(context.Background())
-		logger.Info("Runner Monitor Service started")
-	} else {
-		logger.Info(`Runner Monitor Service disabled (RUNNER_MONITOR_ENABLED="false"; unset it or set any other value to re-enable)`)
-	}
-
 	// Initialize Auth Proxy for custom login UI (replaces the hosted Zitadel login-ui container)
 	// Round 25 hardening (item 15): in production, refuse to start when
 	// ZITADEL_API_CLIENT_ID is empty. Without it, backchannel-logout
@@ -657,7 +625,9 @@ func main() {
 	if err != nil {
 		logger.Fatalf("Invalid runner recovery authorities: %v", err)
 	}
+	var routeWorkers []func()
 	routeOptions := []v2routes.Option{
+		v2routes.WithWorkerStart(func(start func()) { routeWorkers = append(routeWorkers, start) }),
 		v2routes.WithEncryptionKeyring(keyring),
 		v2routes.WithRegistryPublishLimiter(handlers.NewRegistryPublishLimiter()),
 		v2routes.WithVCSPollingEnabled(pollSettings.Enabled),
@@ -676,15 +646,6 @@ func main() {
 	if err != nil {
 		logger.Fatalf("Setting up metrics: %v", err)
 	}
-	var usageReporter usage.Reporter
-	if apiMetrics != nil {
-		usageReporter = apiMetrics
-	}
-	usageDone := make(chan struct{})
-	go func() {
-		defer close(usageDone)
-		usage.NewReconciler(db, logger.Get(), usageReporter).Run(ctx)
-	}()
 	// Assemble the server after the Redis wait and storage check. The audit verify routes get
 	// the configured pool size and write timeout.
 	srv, ansibleServices, apiRedis, err := newAPIServer(ctx, config, db, probe, redisStartup, routeServices{
@@ -714,21 +675,6 @@ func main() {
 	schedulerService.SetCronEnabled(schedulerEnabled)
 	// Job retention opens one connection of its own for each pass, beside the pool (#1487).
 	schedulerService.SetRetentionDatabase(func() (*gorm.DB, error) { return repository.NewDatabase(config.Database) })
-	schedulerService.Start()
-	if schedulerEnabled {
-		logger.Info("Ansible scheduler started")
-	} else {
-		logger.Info(`Ansible scheduler started without cron firing (ANSIBLE_SCHEDULER_ENABLED="false"; unset it or set any other value to fire schedules on their cron)`)
-	}
-
-	// The sweeper ends expired browser sessions (and their Zitadel sessions) every minute. It runs
-	// on every replica; sweeping is idempotent. It stops when the server shuts down.
-	sweepCtx, stopSweeper := context.WithCancel(context.Background())
-	sweeperDone := make(chan struct{})
-	go func() {
-		defer close(sweeperDone)
-		browserSessions.RunSweeper(sweepCtx, auth.SweepInterval)
-	}()
 
 	if ctx.Err() != nil {
 		logger.Fatalf("Stopped before serving: %v", context.Cause(ctx))
@@ -746,6 +692,73 @@ func main() {
 	}
 
 	servers.serve(func(err error) { logger.Fatalf("Server failed to start: %v", err) })
+
+	// The workers start only here. Until the ports are bound a start can still be refused, and its workers
+	// would have queued runs or deleted objects by then. The launcher monitor counts its grace from now, when launchers can reach
+	// this API: counted from earlier, a long start would end the applies of launchers that are alive.
+	for _, start := range routeWorkers {
+		start()
+	}
+
+	// Initialize Drift Detection Service for Terraform workspaces
+	var driftDetectionService *terraform.DriftDetectionService
+	driftDetectionEnabled := os.Getenv("TERRAFORM_DRIFT_DETECTION_ENABLED") != "false" // Enabled by default
+
+	if driftDetectionEnabled {
+		workspaceRepo := repository.NewWorkspaceRepository(db)
+		runRepo := repository.NewRunRepository(db)
+		configVersionRepo := repository.NewConfigurationVersionRepository(db)
+
+		driftDetectionService = terraform.NewDriftDetectionService(
+			workspaceRepo,
+			runRepo,
+			configVersionRepo,
+		)
+
+		// Start the drift detection service
+		driftDetectionService.Start()
+		logger.Info("Terraform Drift Detection Service started")
+	} else {
+		logger.Info(`Drift Detection Service disabled (TERRAFORM_DRIFT_DETECTION_ENABLED="false"; unset it or set any other value to re-enable)`)
+	}
+
+	// Initialize and start Runner Monitor Service (marks stale runners as offline)
+	runnerMonitorEnabled := os.Getenv("RUNNER_MONITOR_ENABLED") != "false" // Enabled by default
+	var runnerMonitorService *runner.MonitorService
+	if runnerMonitorEnabled {
+		runnerRepo := repository.NewRunnerRepository(db)
+		runnerMonitorService = runner.NewMonitorService(runnerRepo)
+		runnerMonitorService.SetLostLauncherHandling(repository.NewRunRepository(db), apiKeyService)
+		go runnerMonitorService.Start(context.Background())
+		logger.Info("Runner Monitor Service started")
+	} else {
+		logger.Info(`Runner Monitor Service disabled (RUNNER_MONITOR_ENABLED="false"; unset it or set any other value to re-enable)`)
+	}
+
+	var usageReporter usage.Reporter
+	if apiMetrics != nil {
+		usageReporter = apiMetrics
+	}
+	usageDone := make(chan struct{})
+	go func() {
+		defer close(usageDone)
+		usage.NewReconciler(db, logger.Get(), usageReporter).Run(ctx)
+	}()
+	schedulerService.Start()
+	if schedulerEnabled {
+		logger.Info("Ansible scheduler started")
+	} else {
+		logger.Info(`Ansible scheduler started without cron firing (ANSIBLE_SCHEDULER_ENABLED="false"; unset it or set any other value to fire schedules on their cron)`)
+	}
+
+	// The sweeper ends expired browser sessions (and their Zitadel sessions) every minute. It runs
+	// on every replica; sweeping is idempotent. It stops when the server shuts down.
+	sweepCtx, stopSweeper := context.WithCancel(context.Background())
+	sweeperDone := make(chan struct{})
+	go func() {
+		defer close(sweeperDone)
+		browserSessions.RunSweeper(sweepCtx, auth.SweepInterval)
+	}()
 
 	// Wait for interrupt signal
 	<-ctx.Done()

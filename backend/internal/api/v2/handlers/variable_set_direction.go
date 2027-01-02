@@ -3,6 +3,7 @@
 package handlers
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -28,62 +29,90 @@ var errVarsetDirects = errors.New("the variable set directs the credentials of A
 // those projects where a job template holds credentials or a job ran with some. A set that reaches
 // no such project is edited as before, and so is every OpenTofu use of it.
 //
-// The permissions are read before the write's transaction, which holds no second connection, and
-// the decision is taken inside it under the set's row lock (VariableSetRepository.Locked), so two
-// writes on one set, one that adds the variable and one that attaches the project, cannot each
-// pass on a state the other is about to change.
-
-// varsetGuard is what the caller may direct, read before the write: the projects among those the
-// set reaches, or would reach, in which they have credential read.
-type varsetGuard struct {
-	allowed map[uuid.UUID]bool
-}
-
-// guardVarset reads which of the projects the set reaches now, or would with global and also, the
-// caller may direct. It refuses nothing. When it cannot tell, it writes a 500 and ok is false.
-func (h *VariableSetHandlerV2) guardVarset(c *gin.Context, userID uuid.UUID, set *models.VariableSet, global bool, also []uuid.UUID) (g *varsetGuard, ok bool) {
-	projects, err := repository.CredentialedProjects(h.variableSetRepo.DB().WithContext(c.Request.Context()), set, global || set.Global, also)
-	if err != nil {
-		jsonapi.WriteError(c, http.StatusInternalServerError, "Internal Server Error", "Failed to check permissions")
-		return nil, false
-	}
-	g = &varsetGuard{allowed: make(map[uuid.UUID]bool, len(projects))}
-	for i := range projects {
-		allowed, err := h.rbacService.CheckAnsibleResourcePermission(
-			c.Request.Context(), userID, rbac.ResourceTypeAnsibleCredential, "", rbac.PermissionAnsibleCredentialRead, &projects[i],
-		)
-		if err != nil {
-			jsonapi.WriteError(c, http.StatusInternalServerError, "Internal Server Error", "Failed to check permissions")
-			return nil, false
-		}
-		g.allowed[projects[i]] = allowed
-	}
-	return g, true
-}
-
-// holds decides, under the set's lock, a write that directs: errVarsetDirects when the set, as it
-// will be with global and also, reaches a project the caller was not found able to direct. A
-// project that came into reach after the permissions were read is one of those.
+// The decision is taken, and the permissions for it are read, in the write's transaction under the
+// set's row lock (VariableSetRepository.Locked). So two writes on one set, one that adds the variable
+// and one that attaches the project, cannot each pass on a state the other is about to change, and a
+// write that waited for the lock does not pass on a permission that was taken away meanwhile.
 //
-// A nil guard is a write whose request alone showed it directs nothing, so no permission was read
-// for it; should it direct after all, it is refused.
-func (g *varsetGuard) holds(tx *gorm.DB, set *models.VariableSet, global bool, also []uuid.UUID, directs bool) error {
-	if !directs {
+// A project's own set is also part of what the project's job templates run: a write that changes what
+// its env variables give their jobs takes what changing such a template takes, job execute in the project
+// of each inventory they use, when that is another one. A set of the organization is not held to this.
+// An OpenTofu variable reaches no such job.
+
+// errVarsetInventories refuses a write that changes what jobs on another project's inventory get.
+var errVarsetInventories = errors.New("the variable set reaches jobs on the inventories of other projects")
+
+// varsetGuard decides what the caller may change about a variable set.
+type varsetGuard struct {
+	ctx    context.Context //nolint:containedctx // of the one request the guard is made for
+	rbac   *rbac.Service
+	userID uuid.UUID
+}
+
+// varsetChange is what a write changes: where credentials are sent, and what any Ansible job gets.
+type varsetChange struct {
+	directs, reaches bool
+}
+
+func (h *VariableSetHandlerV2) guardVarset(c *gin.Context, userID uuid.UUID) varsetGuard {
+	return varsetGuard{ctx: c.Request.Context(), rbac: h.rbacService, userID: userID}
+}
+
+// holds decides, in the transaction that makes the change and under the set's lock: errVarsetDirects
+// when the change directs and the set, as it will be with global and also, reaches a project the caller
+// may not direct, and errVarsetInventories when it reaches jobs on an inventory of a project the caller
+// may not run jobs in.
+func (g varsetGuard) holds(tx *gorm.DB, set *models.VariableSet, global bool, also []uuid.UUID, change varsetChange) error {
+	if change.directs {
+		projects, err := repository.CredentialedProjects(tx, set, global, also)
+		if err != nil {
+			return err
+		}
+		if err := g.mayIn(tx, projects, rbac.ResourceTypeAnsibleCredential, rbac.PermissionAnsibleCredentialRead, errVarsetDirects); err != nil {
+			return err
+		}
+	}
+	if !change.reaches {
 		return nil
 	}
-	if g == nil {
-		return errVarsetDirects
-	}
-	projects, err := repository.CredentialedProjects(tx, set, global, also)
+	projects, err := repository.VariableSetInventoryProjects(tx, set, also, true)
 	if err != nil {
 		return err
 	}
-	for _, project := range projects {
-		if !g.allowed[project] {
-			return errVarsetDirects
+	return g.mayIn(tx, projects, rbac.ResourceTypeAnsibleJob, rbac.PermissionAnsibleJobExecute, errVarsetInventories)
+}
+
+// mayIn answers refusal unless the caller has the permission in each of the projects.
+func (g varsetGuard) mayIn(tx *gorm.DB, projects []uuid.UUID, resource rbac.ResourceType, permission rbac.Permission, refusal error) error {
+	service := g.rbac.On(tx)
+	for i := range projects {
+		allowed, err := service.CheckAnsibleResourcePermission(g.ctx, g.userID, resource, "", permission, &projects[i])
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			allowed, err = false, nil // the project is being deleted
+		}
+		if err != nil {
+			return fmt.Errorf("checking %s in project %s: %w", permission, projects[i], err)
+		}
+		if !allowed {
+			return refusal
 		}
 	}
 	return nil
+}
+
+// varsetRefused answers a write that holds refused, and reports whether it did. change is what the write
+// does to a variable that directs credentials.
+func varsetRefused(c *gin.Context, err error, change string) bool {
+	switch {
+	case errors.Is(err, errVarsetDirects):
+		refuseVarsetDirection(c, change)
+	case errors.Is(err, errVarsetInventories):
+		jsonapi.WriteError(c, http.StatusForbidden, "Forbidden",
+			"Changing what this variable set gives to Ansible jobs requires permission to run jobs in the project of every inventory the project's job templates use")
+	default:
+		return false
+	}
+	return true
 }
 
 func refuseVarsetDirection(c *gin.Context, change string) {
@@ -145,32 +174,37 @@ func varsetProjectsChange(tx *gorm.DB, setID string, add, remove []uuid.UUID, re
 // varsetVariableDirects reports whether a stored variable directs credentials. One whose value
 // cannot be read counts as one that does.
 func (h *VariableSetHandlerV2) varsetVariableDirects(v *models.VariableSetVariable) bool {
-	if v.Category != "" && v.Category != "env" {
+	if !reachesAnsible(v.Category) {
 		return false // an OpenTofu variable reaches no Ansible job, readable or not
 	}
 	value, ok := h.readableVarsetValue(v)
 	return !ok || ansible.CheckStoredVariable(v.Category, v.Key, value) != nil
 }
 
-// varsetDirects reports whether the set, read through tx, holds a variable that directs credentials.
-func (h *VariableSetHandlerV2) varsetDirects(tx *gorm.DB, setID string) (bool, error) {
+// reachesAnsible reports whether an Ansible job gets variables of the category.
+func reachesAnsible(category string) bool { return category == "" || category == "env" }
+
+// varsetHolds is what a change of the whole set, read through tx, changes: whether it holds a variable
+// that directs credentials, and one that Ansible jobs get.
+func (h *VariableSetHandlerV2) varsetHolds(tx *gorm.DB, setID string) (varsetChange, error) {
+	var change varsetChange
 	var variables []models.VariableSetVariable
 	if err := tx.Where("variable_set_id = ?", setID).Find(&variables).Error; err != nil {
-		return false, fmt.Errorf("reading the variables of variable set %s: %w", setID, err)
+		return change, fmt.Errorf("reading the variables of variable set %s: %w", setID, err)
 	}
 	for i := range variables {
-		if h.varsetVariableDirects(&variables[i]) {
-			return true, nil
-		}
+		change.reaches = change.reaches || reachesAnsible(variables[i].Category)
+		change.directs = change.directs || h.varsetVariableDirects(&variables[i])
 	}
-	return false, nil
+	return change, nil
 }
 
-// varsetVariableChanges reports whether giving the stored variable a new key, value or category,
-// each nil for none, changes where credentials are sent: the variable directs them before or after
-// and is not the same after as before. A value sent for a variable whose value is not shown, an
-// encrypted or a sensitive one, is always a change, so the answer never says whether a guess matched.
-func (h *VariableSetHandlerV2) varsetVariableChanges(stored *models.VariableSetVariable, key, value, category *string) bool {
+// varsetVariableChanges reports what giving the stored variable a new key, value or category, each nil
+// for none, changes: where credentials are sent, when the variable directs them before or after and is
+// not the same after as before, and what Ansible jobs get, when they get it before or after. A value sent
+// for a variable whose value is not shown, an encrypted or a sensitive one, is always a change, so the
+// answer never says whether a guess matched.
+func (h *VariableSetHandlerV2) varsetVariableChanges(stored *models.VariableSetVariable, key, value, category *string) varsetChange {
 	before, readable := h.readableVarsetValue(stored)
 	afterKey, afterValue, afterCategory := stored.Key, before, stored.Category
 	if key != nil {
@@ -184,12 +218,12 @@ func (h *VariableSetHandlerV2) varsetVariableChanges(stored *models.VariableSetV
 		afterValue = *value
 	}
 	if afterKey == stored.Key && afterCategory == stored.Category && sameValue {
-		return false
+		return varsetChange{}
 	}
+	change := varsetChange{reaches: reachesAnsible(stored.Category) || reachesAnsible(afterCategory)}
 	// A value that cannot be read and is not replaced counts as one that directs wherever a job
 	// would receive it, so giving it the env category is such a change.
-	if !readable && value == nil && (afterCategory == "" || afterCategory == "env") {
-		return true
-	}
-	return h.varsetVariableDirects(stored) || ansible.CheckStoredVariable(afterCategory, afterKey, afterValue) != nil
+	change.directs = !readable && value == nil && reachesAnsible(afterCategory) ||
+		h.varsetVariableDirects(stored) || ansible.CheckStoredVariable(afterCategory, afterKey, afterValue) != nil
+	return change
 }

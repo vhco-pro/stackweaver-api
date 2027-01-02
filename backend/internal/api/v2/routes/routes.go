@@ -74,6 +74,7 @@ type setupConfig struct {
 	runEmailNow            func() time.Time
 	startupCtx             context.Context
 	stateDisposalContext   context.Context
+	workerStart            func(start func())
 	runnerIsolation        terraformHandlers.RunnerIsolationAuthority
 	mutationAuthority      handlers.MutationAdmissionAuthority
 	publicationCapacity    *state.PublicationCapacity
@@ -195,6 +196,25 @@ func WithStatePublicationCapacity(capacity *state.PublicationCapacity) Option {
 // WithStateDisposal starts the state disposal sweep for the API process lifetime.
 func WithStateDisposal(ctx context.Context) Option {
 	return func(c *setupConfig) { c.stateDisposalContext = ctx }
+}
+
+// WithWorkerStart hands the start of each storage and cleanup worker to later, for the API to call once it
+// listens. Without it a worker starts while the routes are set up.
+func WithWorkerStart(later func(start func())) Option {
+	return func(c *setupConfig) { c.workerStart = later }
+}
+
+// startWorker starts a worker, or leaves that to WithWorkerStart. start must not block.
+func (c *setupConfig) startWorker(name string, start func()) {
+	logged := func() {
+		logger.Infof("Starting the %s", name)
+		start()
+	}
+	if c.workerStart == nil {
+		logged()
+		return
+	}
+	c.workerStart(logged)
 }
 
 // WithPlatformAdmin gives the install-wide routes the platform administrator the API started
@@ -1018,9 +1038,9 @@ func SetupV2Routes(
 	workspaceHandler.SetStateRecoveryService(stateService)
 	runHandler.SetStateService(stateService)
 	if cfg.stateDisposalContext != nil {
-		go stateService.RunObjectDisposal(cfg.stateDisposalContext)
-		go repository.RunObjectDisposals(cfg.stateDisposalContext, db, storageClient)
-		go stateService.RunTombstonePurge(cfg.stateDisposalContext, svcaudit.New(db))
+		cfg.startWorker("state object disposal", func() { go stateService.RunObjectDisposal(cfg.stateDisposalContext) })
+		cfg.startWorker("object disposal", func() { go repository.RunObjectDisposals(cfg.stateDisposalContext, db, storageClient) })
+		cfg.startWorker("tombstone purge", func() { go stateService.RunTombstonePurge(cfg.stateDisposalContext, svcaudit.New(db)) })
 	}
 
 	// State Versions Handlers (reuse same storage client as configuration versions)
@@ -1399,6 +1419,7 @@ func SetupV2Routes(
 				workItemService(db, ansibleRedisQueue),
 			)
 			appHandler.SetCaptureQueue(cfg.keyQueues.WebhookCaptures, cfg.keyQueues.WaitingDeliveries)
+			appHandler.SetInventoryQueue(cfg.keyQueues.Inventories)
 			appHandler.SetPolling(repository.NewVCSPollRepository(db), repository.NewVCSConnectionHealthRepository(db))
 			// Push events also launch templates that opted into webhook launches
 			appHandler.SetTemplateLauncher(
@@ -1491,6 +1512,7 @@ func SetupV2Routes(
 				workItemService(db, ansibleRedisQueue),
 			)
 			adoHandler.SetCaptureQueue(cfg.keyQueues.WebhookCaptures, cfg.keyQueues.WaitingDeliveries)
+			adoHandler.SetInventoryQueue(cfg.keyQueues.Inventories)
 			adoHandler.SetPolling(repository.NewVCSPollRepository(db), repository.NewVCSConnectionHealthRepository(db))
 			// Push events also launch templates that opted into webhook launches
 			adoHandler.SetTemplateLauncher(
@@ -1706,7 +1728,7 @@ func SetupV2Routes(
 		atRestCrypto,
 		vcsRegistry,
 		vcsConnectionRepo,
-		cfg.keyQueues.InventoryDeletes,
+		cfg.keyQueues,
 	)
 
 	// Initialize Ansible Workflow repository and routes
@@ -1728,6 +1750,7 @@ func SetupV2Routes(
 		repository.NewAnsibleJobTemplateRepository(db),
 		ansibleServices.JobService,
 	)
+	provisioningCallbackHandler.SetInventoryQueue(cfg.keyQueues.Inventories)
 	// The body is one short key, so anything past 64 KiB is refused before it is read.
 	r.POST("/api/v2/ansible/job-templates/:id/callback", middleware.MaxBodyBytes(64<<10), provisioningCallbackHandler.Handle)
 
@@ -1796,33 +1819,35 @@ func SetupV2Routes(
 	// database, as some tests build one, starts no sweep.
 	sweeps := storageClient != nil && db != nil
 	if sweeps {
-		ansible.StartPlaybookSnapshotCleanup(context.Background(), db, storageClient)
+		cfg.startWorker("playbook snapshot cleanup", func() { ansible.StartPlaybookSnapshotCleanup(context.Background(), db, storageClient) })
 	}
 	// A run log that its completion did not archive is archived here. Every API replica sweeps: two
 	// that copy one log write the same bytes.
 	if sweeps && logBufferService != nil {
-		(&logarchive.Sweeper{DB: db, Logs: logBufferService, Store: storageClient}).Start(redisCtx)
+		archiver := &logarchive.Sweeper{DB: db, Logs: logBufferService, Store: storageClient}
+		cfg.startWorker("run log archiver", func() { archiver.Start(redisCtx) })
 	}
 	storageCleanupCtx := cfg.startupCtx
 	if storageCleanupCtx == nil {
 		storageCleanupCtx = context.Background()
 	}
 	if cacheCleanup {
-		(&cachejanitor.Janitor{
+		janitor := &cachejanitor.Janitor{
 			DB:                 db,
 			Store:              storageClient,
 			OpenCursorDB:       cfg.openStorageDB,
 			DefaultLimit:       settings.DeploymentCacheSizeLimit(os.Getenv),
 			DeploymentQuota:    repository.DeploymentStorageQuota(),
 			PromotionRetention: 7 * 24 * time.Hour,
-		}).Start(storageCleanupCtx, time.Hour)
+		}
+		cfg.startWorker("cache janitor", func() { janitor.Start(storageCleanupCtx, time.Hour) })
 	}
 	if sweeps && cfg.openStorageDB != nil {
 		measurer := storageusage.NewMeasurer(cfg.openStorageDB, storageClient, settings.StorageMeasureInterval(os.Getenv))
 		if cfg.metrics != nil {
 			measurer.SetReporter(cfg.metrics)
 		}
-		measurer.Start(storageCleanupCtx)
+		cfg.startWorker("storage measurer", func() { measurer.Start(storageCleanupCtx) })
 	}
 	// The long-poll heartbeat, woken across replicas through Redis (#933, D3, D10).
 	if redisQueue != nil {
@@ -1844,7 +1869,7 @@ func SetupV2Routes(
 		// then bind each job to that runner's org/pool/assignment. Registered after
 		// /register so the middleware does not apply to it.
 		runnerAuthed := runnerAgent.Group("")
-		runnerAuthed.Use(middleware.RunnerAuth(runnerRepo, &middleware.LauncherTrust{Permissions: rbacService}), runnerRateLimit, middleware.RequireEncryptionLease(atRestCrypto))
+		runnerAuthed.Use(middleware.RunnerAuth(runnerRepo, &middleware.LauncherTrust{Permissions: rbacService}), runnerRateLimit, middleware.RequireEncryptionLease(atRestCrypto), middleware.CanonicalJobID())
 		{
 			// A job token (#933, D1) reaches one job's data and nothing that acts for the runner.
 			runnerAuthed.POST("/heartbeat", middleware.RequireRunnerToken(), middleware.RequireJobTokenLauncher(), runnerAgentHandler.Heartbeat)

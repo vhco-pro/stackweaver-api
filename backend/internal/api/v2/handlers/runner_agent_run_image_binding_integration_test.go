@@ -234,6 +234,22 @@ func TestWaitingJob_RunImageGoneBeforeATokenRetry(t *testing.T) {
 		return f, id, launched
 	}
 
+	t.Run("edited reference and digest", func(t *testing.T) {
+		f, id, launched := setup(t)
+		first := f.job(t, id).Placement
+		f.editRunImage(t, launched, map[string]any{
+			"image": "registry.example.test/acme/launched:2", "digest": "sha256:" + strings.Repeat("a", 64),
+		})
+		rec := token(t, f, id)
+		var tok runnercontract.JobToken
+		if err := json.Unmarshal(rec.Body.Bytes(), &tok); err != nil || rec.Code != http.StatusOK || tok.Image == nil {
+			t.Fatalf("the retry returned status %d, image %v, decode error %v", rec.Code, tok.Image, err)
+		}
+		if tok.Image.Ref != first.Image || tok.Image.Digest != first.ImageDigest {
+			t.Errorf("the retry returned image %q, digest %q, want %q, %q", tok.Image.Ref, tok.Image.Digest, first.Image, first.ImageDigest)
+		}
+	})
+
 	unusable := map[string]func(t *testing.T, f *waitingRunFixture, image uuid.UUID){
 		"deleted": func(t *testing.T, f *waitingRunFixture, image uuid.UUID) { t.Helper(); f.editRunImage(t, image, nil) },
 		"of the other engine": func(t *testing.T, f *waitingRunFixture, image uuid.UUID) {

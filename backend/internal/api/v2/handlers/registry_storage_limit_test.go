@@ -248,14 +248,14 @@ func TestRegistryStorageLimit_RefusesAPublishPastIt(t *testing.T) {
 					provider = f.provider(t, "boundary")
 					var previousChecksums string
 					if kind == "second platform" {
-						firstBinary := []byte("first binary")
+						firstBinary := providerArchive("first binary")
 						first, _ := f.providerRequest(t, provider, "amd64", firstBinary, false)
 						if rec := serveRegistryPublish(router, first); rec.Code != http.StatusCreated {
 							t.Fatalf("publishing the first platform returned %d %s", rec.Code, rec.Body.String())
 						}
 						previousChecksums = fmt.Sprintf("%x  terraform-provider-%s_1.0.0_linux_amd64.zip\n", sha256.Sum256(firstBinary), provider.Name)
 					}
-					req, size = f.providerRequest(t, provider, "arm64", []byte("second binary"), true, previousChecksums)
+					req, size = f.providerRequest(t, provider, "arm64", providerArchive("second binary"), true, previousChecksums)
 				}
 				before, keysBefore := registryStorageState(t, f.db, f.org.ID, store)
 				var used int64
@@ -358,7 +358,7 @@ func TestRegistryStorageLimit_ConcurrentPublishes(t *testing.T) {
 	store := storagetest.NewMemory()
 	routers := [2]*gin.Engine{f.router(f.db, store), f.router(f.db, store)}
 	// Give each archive and signed platform more than half of the same limit.
-	binary := make([]byte, 200)
+	binary := providerArchive(strings.Repeat("x", 200))
 	padding := make([]byte, 280)
 	random := rand.New(rand.NewPCG(1, 2))
 	for i := range padding {

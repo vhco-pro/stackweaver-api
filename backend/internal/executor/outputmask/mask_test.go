@@ -66,6 +66,7 @@ func TestMask_AddInventory(t *testing.T) {
 		"JSON on one line": {`{"db_password": pw-12345, "port": 8443`, "pw-12345 8443", "*** 8443"},
 		"one INI line":     {"web-1 ansible_password=pw-12345", "web-1 pw-12345", "web-1 ***"},
 		"YAML":             {"all:\n  hosts:\n    web-1:\n      ansible_password: pw-12345\n", "web-1 pw-12345", "web-1 ***"},
+		"TOML":             {"[all.hosts.web-1]\nansible_password = \"pw\\\"12\\\\345\" # new\napi_token = \"caf\\u00e9-1\"\n", `web-1 pw"12\345 café-1`, "web-1 *** ***"},
 		"broken YAML":      {"all:\n  hosts: [\n    ansible_password: \"pw-12345\"\n", "hosts: pw-12345", "hosts: ***"},
 	} {
 		t.Run(name, func(t *testing.T) {

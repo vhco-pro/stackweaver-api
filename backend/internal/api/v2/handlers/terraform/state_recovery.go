@@ -73,7 +73,7 @@ func (h *WorkspaceHandlerV2) AuthorizeStateRecovery(c *gin.Context) {
 	c.Header("Cache-Control", "private, no-store")
 	workspace, err := h.workspaceRepo.WithContext(c.Request.Context()).GetByID(c.Param("id"))
 	if err != nil {
-		jsonapi.WriteErrorNoDetail(c, http.StatusNotFound, "Workspace not found")
+		jsonapi.WriteLookupErrorNoDetail(c, err, "Workspace not found")
 		return
 	}
 	if !h.authorizeStateRecoveryOperator(c, workspace) {

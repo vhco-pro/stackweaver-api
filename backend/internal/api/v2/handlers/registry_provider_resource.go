@@ -122,7 +122,7 @@ func (h *RegistryProviderResourceHandler) CreateProvider(c *gin.Context) {
 
 	org, err := h.orgRepo.GetByName(c.Param("name"))
 	if err != nil {
-		regProvErr(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -226,7 +226,7 @@ func (h *RegistryProviderResourceHandler) CreateProvider(c *gin.Context) {
 func (h *RegistryProviderResourceHandler) ListProviders(c *gin.Context) {
 	org, err := h.orgRepo.GetByName(c.Param("name"))
 	if err != nil {
-		regProvErr(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -246,7 +246,7 @@ func (h *RegistryProviderResourceHandler) ListProviders(c *gin.Context) {
 	page, perPage := jsonapi.PageParams(c, 100, 100)
 	providers, total, err := h.providerRepo.ListByOrganization(org.ID, registryName, perPage, jsonapi.Offset(page, perPage))
 	if err != nil {
-		regProvErr(c, http.StatusInternalServerError, "Internal Server Error", err.Error())
+		jsonapi.WriteLookupError(c, err, "Registry provider not found")
 		return
 	}
 
@@ -322,12 +322,12 @@ func (h *RegistryProviderResourceHandler) resolveComposite(c *gin.Context) (*mod
 	}
 	org, err := h.orgRepo.GetByName(c.Param("name"))
 	if err != nil {
-		regProvErr(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return nil, false
 	}
 	provider, err := h.providerRepo.WithContext(c.Request.Context()).GetSummaryByComposite(org.ID, c.Param("registry_name"), c.Param("namespace"), c.Param("provider_name"))
 	if err != nil {
-		regProvErr(c, http.StatusNotFound, "Not Found", "Registry provider not found")
+		jsonapi.WriteLookupError(c, err, "Registry provider not found")
 		return nil, false
 	}
 	return provider, true
@@ -346,7 +346,7 @@ func (h *RegistryProviderResourceHandler) resolveByID(c *gin.Context) (*models.P
 	}
 	provider, err := h.providerRepo.GetByID(id)
 	if err != nil {
-		regProvErr(c, http.StatusNotFound, "Not Found", "Registry provider not found")
+		jsonapi.WriteLookupError(c, err, "Registry provider not found")
 		return nil, false
 	}
 	return provider, true

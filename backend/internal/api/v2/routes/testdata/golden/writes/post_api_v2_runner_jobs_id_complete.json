@@ -313,6 +313,9 @@
               "type": "object",
               "nullable": true,
               "properties": {
+                "from_tag": {
+                  "type": "boolean"
+                },
                 "lfs_pointer_count": {
                   "type": "integer"
                 },

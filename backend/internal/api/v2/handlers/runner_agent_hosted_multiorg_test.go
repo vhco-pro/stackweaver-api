@@ -114,6 +114,30 @@ func (f *hostedRunnerFixture) offers(t *testing.T, key string) []string {
 	return ids
 }
 
+// Refused work is given back before the next is reserved, so it does not fill a pool with a limit of one.
+func TestHostedRunner_RefusedWorkFreesItsPoolsLimit(t *testing.T) {
+	f := setupHostedRunnerFixture(t)
+	_, refused := f.hostedOrgRun(t, "capped")
+	var run models.Run
+	if err := f.db.First(&run, "id = ?", refused).Error; err != nil {
+		t.Fatal(err)
+	}
+	newer := &models.Run{WorkspaceID: run.WorkspaceID, Status: run.Status, Operation: run.Operation, AgentPoolID: run.AgentPoolID}
+	if err := f.db.Create(newer).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.db.Delete(&models.Run{}, "id = ?", newer.ID) })
+	if err := f.db.Model(&run).Updates(map[string]any{"attempt": -1, "created_at": time.Now().Add(-time.Hour)}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Model(&models.AgentPool{}).Where("id = ?", *run.AgentPoolID).Update("max_concurrent_jobs", 1).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got := f.offers(t, "hosted"); !slices.Equal(got, []string{newer.ID}) {
+		t.Errorf("offered %v, want only %s", got, newer.ID)
+	}
+}
+
 func TestHostedRunner_ServesEveryOrganizationOfItsGroup(t *testing.T) {
 	f := setupHostedRunnerFixture(t)
 	_, runA := f.hostedOrgRun(t, "a")

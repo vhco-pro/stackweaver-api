@@ -311,6 +311,13 @@ var physicalTombstoneReads = map[string]map[string]string{
 	"core/repository/ansible_playbook.go:lockCredentialSet": { //nolint:gosec // G101: a function name, not a credential
 		"ansible_credentials": "Locks every credential of a template's stored set, so an edit or delete of one waits.",
 	},
+	"core/repository/ansible_job.go:deleteExpiredBatch": {
+		"ansible_job_templates": "Locks the retention policies of the templates of jobs already read from live projects.",
+	},
+	"core/repository/ansible_playbook.go:templateInventoryProjects": {
+		"ansible_job_templates": "A rights check counts every stored template, so a kept row never widens what an edit may do.",
+		"ansible_inventories":   "A rights check counts every stored inventory and input, so a kept row never widens what an edit may do.",
+	},
 	"core/repository/ansible_credential_type.go:lockCredentialType": {
 		"organizations": "Serializes credential type writes with physical organization removal.",
 	},
@@ -394,6 +401,9 @@ var physicalTombstoneReads = map[string]map[string]string{
 	},
 	"core/repository/state_lock.go:AcquireLock": {
 		"workspaces": "A lock must keep a run out of the state also while its workspace is kept after a delete.",
+	},
+	"core/repository/work_item_rules.go:AbandonedWorkItems": {
+		"agent_pools": "The rule judges a work item that waits, and a delete cancels the waiting work items of its organization.",
 	},
 	"core/repository/workspace.go:Unlock": {
 		"agent_pools": "The pools of the runs that waited for the unlock only get a wakeup, which starts nothing by itself.",

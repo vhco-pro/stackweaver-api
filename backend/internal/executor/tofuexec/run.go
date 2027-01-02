@@ -1216,7 +1216,15 @@ func runVars(ctx context.Context, arts *runnercontract.TofuArtifacts, secrets *e
 	if arts.Mirror != nil {
 		networkMirror = arts.Mirror.ProviderNetworkMirror
 	}
-	cfg := providerInstallation(networkMirror, cache.mirror, cache.include)
+	var own []string
+	if arts.Registry != nil {
+		for _, h := range arts.Registry.Hosts {
+			if h.Host != "" {
+				own = append(own, h.Host)
+			}
+		}
+	}
+	cfg := providerInstallation(networkMirror, cache.mirror, cache.include, own)
 	cache.source = "registry"
 	if networkMirror != "" {
 		cache.source = "mirror"

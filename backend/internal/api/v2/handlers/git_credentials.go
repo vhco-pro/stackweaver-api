@@ -174,7 +174,7 @@ func (s *gitCredentialScope) allow(c *gin.Context, write bool) bool {
 func (h *GitCredentialHandler) orgScope(c *gin.Context, write bool) (*gitCredentialScope, bool) {
 	org, err := h.orgRepo.GetByName(c.Param("name"))
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, jsonapi.TitleNotFound, "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return nil, false
 	}
 	s, ok := h.scope(c, org, "Organization not found")
@@ -194,7 +194,7 @@ func (h *GitCredentialHandler) credentialScope(c *gin.Context, write bool, kinds
 	}
 	org, err := h.orgRepo.GetByID(cred.OrganizationID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, jsonapi.TitleNotFound, "Git credential not found")
+		jsonapi.WriteLookupError(c, err, "Git credential not found")
 		return nil, nil, false
 	}
 	s, ok := h.scope(c, org, "Git credential not found")
@@ -474,6 +474,12 @@ func (h *GitCredentialHandler) apply(c *gin.Context, s *gitCredentialScope, cred
 	}
 	set(&cred.Name, a.Name)
 	set(&cred.Host, a.Host)
+	if a.PathPrefix != nil && strings.Contains(*a.PathPrefix, "%20") && cred.Protocol() == "https" {
+		// Git asks with the decoded path, so this prefix would match nothing. It is not decoded here,
+		// because a credential must not move to another path unseen.
+		unprocessable(c, "data.attributes.path-prefix", "write a space instead of %20")
+		return false
+	}
 	set(&cred.PathPrefix, a.PathPrefix)
 	set(&cred.Username, a.Username)
 	set(&cred.KnownHosts, a.KnownHosts)
@@ -495,7 +501,7 @@ func (h *GitCredentialHandler) apply(c *gin.Context, s *gitCredentialScope, cred
 			}
 			conn, err := h.vcsRepo.GetInOrganization(c.Request.Context(), connID, s.org.ID)
 			if err != nil {
-				jsonapi.WriteError(c, http.StatusNotFound, jsonapi.TitleNotFound, "VCS connection not found")
+				jsonapi.WriteLookupError(c, err, "VCS connection not found")
 				return false
 			}
 			if !conn.Narrowable() {

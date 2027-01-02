@@ -141,7 +141,12 @@ func setupRequestContract(t *testing.T) *requestContractFixture {
 		&models.TeamProjectAccess{ID: uuid.New(), TeamID: team.ID, ProjectID: project.ID, Access: &admin},
 		inventory, host, group, source, credential, playbook, template, workflow, gate, channel, connection, job,
 		&models.AnsibleJobEvent{ID: uuid.New(), JobID: job.ID, Counter: 1, Event: "runner_on_ok", Stdout: "PLAY [all]\n"},
-		&models.AnsibleJobEvent{ID: uuid.New(), JobID: job.ID, Counter: 2, Event: "playbook_on_stats", Stdout: "ok=1 changed=0\n"},
+		&models.AnsibleJobEvent{ID: uuid.New(), JobID: job.ID, Counter: 2, Event: "galaxy_install_failed", Stderr: "ERROR! could not resolve\n", Failed: true},
+		&models.AnsibleJobEvent{ID: uuid.New(), JobID: job.ID, Counter: 3, Event: "runner_stderr", Stderr: "[WARNING]: a"},
+		&models.AnsibleJobEvent{ID: uuid.New(), JobID: job.ID, Counter: 4, Event: "runner_stderr", Stderr: "[WARNING]: b"},
+		&models.AnsibleJobEvent{ID: uuid.New(), JobID: job.ID, Counter: 5, Event: "runner_output", Stdout: "one"},
+		&models.AnsibleJobEvent{ID: uuid.New(), JobID: job.ID, Counter: 6, Event: "runner_output", Stdout: "two"},
+		&models.AnsibleJobEvent{ID: uuid.New(), JobID: job.ID, Counter: 7, Event: "playbook_on_stats", Stdout: "ok=1 changed=0\n"},
 	} {
 		if err := db.Create(row).Error; err != nil {
 			t.Fatalf("seeding %T: %v", row, err)
@@ -603,7 +608,7 @@ func TestAnsibleRequestContract(t *testing.T) {
 		if code != http.StatusOK || !strings.HasPrefix(header.Get("Content-Type"), "text/plain") {
 			t.Fatalf("output: %d %s (%s)", code, header.Get("Content-Type"), body)
 		}
-		if string(body) != "PLAY [all]\nok=1 changed=0\n" {
+		if string(body) != "PLAY [all]\nERROR! could not resolve\n[WARNING]: a\n[WARNING]: b\none\ntwo\nok=1 changed=0\n" {
 			t.Errorf("output body %q", body)
 		}
 	})

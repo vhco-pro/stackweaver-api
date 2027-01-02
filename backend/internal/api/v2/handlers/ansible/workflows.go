@@ -384,7 +384,7 @@ func (h *WorkflowHandler) List(c *gin.Context) {
 	orgName := c.Param("name")
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, jsonapi.TitleNotFound, "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -430,7 +430,7 @@ func (h *WorkflowHandler) Create(c *gin.Context) {
 	orgName := c.Param("name")
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, jsonapi.TitleNotFound, "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -628,7 +628,7 @@ func (h *WorkflowHandler) Update(c *gin.Context) {
 
 	workflow, err := h.workflowRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, jsonapi.TitleNotFound, "Workflow not found")
+		jsonapi.WriteLookupError(c, err, "Workflow not found")
 		return
 	}
 
@@ -769,7 +769,7 @@ func (h *WorkflowHandler) Delete(c *gin.Context) {
 
 	workflow, err := h.workflowRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, jsonapi.TitleNotFound, "Workflow not found")
+		jsonapi.WriteLookupError(c, err, "Workflow not found")
 		return
 	}
 
@@ -818,7 +818,7 @@ func (h *WorkflowHandler) CreateNode(c *gin.Context) {
 
 	workflow, err := h.workflowRepo.GetByID(workflowID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, jsonapi.TitleNotFound, "Workflow not found")
+		jsonapi.WriteLookupError(c, err, "Workflow not found")
 		return
 	}
 
@@ -1046,7 +1046,7 @@ func (h *WorkflowHandler) ListNodes(c *gin.Context) {
 
 	workflow, err := h.workflowRepo.GetByID(workflowID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, jsonapi.TitleNotFound, "Workflow not found")
+		jsonapi.WriteLookupError(c, err, "Workflow not found")
 		return
 	}
 
@@ -1092,13 +1092,13 @@ func (h *WorkflowHandler) UpdateNode(c *gin.Context) {
 
 	node, err := h.workflowRepo.GetNodeByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, jsonapi.TitleNotFound, "Node not found")
+		jsonapi.WriteLookupError(c, err, "Node not found")
 		return
 	}
 
 	workflow, err := h.workflowRepo.GetByID(node.WorkflowID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, jsonapi.TitleNotFound, "Workflow not found")
+		jsonapi.WriteLookupError(c, err, "Workflow not found")
 		return
 	}
 
@@ -1260,13 +1260,13 @@ func (h *WorkflowHandler) DeleteNode(c *gin.Context) {
 
 	node, err := h.workflowRepo.GetNodeByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, jsonapi.TitleNotFound, "Node not found")
+		jsonapi.WriteLookupError(c, err, "Node not found")
 		return
 	}
 
 	workflow, err := h.workflowRepo.GetByID(node.WorkflowID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, jsonapi.TitleNotFound, "Workflow not found")
+		jsonapi.WriteLookupError(c, err, "Workflow not found")
 		return
 	}
 
@@ -1310,7 +1310,7 @@ func (h *WorkflowHandler) CreateEdge(c *gin.Context) {
 
 	workflow, err := h.workflowRepo.GetByID(workflowID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, jsonapi.TitleNotFound, "Workflow not found")
+		jsonapi.WriteLookupError(c, err, "Workflow not found")
 		return
 	}
 
@@ -1386,7 +1386,7 @@ func (h *WorkflowHandler) ListEdges(c *gin.Context) {
 
 	workflow, err := h.workflowRepo.GetByID(workflowID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, jsonapi.TitleNotFound, "Workflow not found")
+		jsonapi.WriteLookupError(c, err, "Workflow not found")
 		return
 	}
 
@@ -1432,13 +1432,13 @@ func (h *WorkflowHandler) DeleteEdge(c *gin.Context) {
 
 	edge, err := h.workflowRepo.GetEdgeByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, jsonapi.TitleNotFound, "Edge not found")
+		jsonapi.WriteLookupError(c, err, "Edge not found")
 		return
 	}
 
 	workflow, err := h.workflowRepo.GetByID(edge.WorkflowID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, jsonapi.TitleNotFound, "Workflow not found")
+		jsonapi.WriteLookupError(c, err, "Workflow not found")
 		return
 	}
 

@@ -60,9 +60,11 @@ func effectiveTeamAccessRows(repo *repository.TeamRepository, viewer teamViewer,
 				continue
 			}
 			doc := formatTeamWorkspaceAccessResponse(grant)
-			appendRow(doc.ID, &grant.Team, effectiveTeamAccess{
-				Source: "workspace", GrantID: doc.ID, Access: doc.Attributes.Access, Permissions: doc.Attributes.Permissions,
-			})
+			attrs := effectiveTeamAccess{Source: "workspace", GrantID: doc.ID, Access: doc.Attributes.Access}
+			if attrs.Access == "custom" {
+				attrs.Permissions = &doc.Attributes.TeamWorkspacePermissions
+			}
+			appendRow(doc.ID, &grant.Team, attrs)
 		}
 	}
 

@@ -87,7 +87,7 @@ func (h *OrganizationMembershipHandlerV2) List(c *gin.Context) {
 	// Get organization
 	org, err := h.orgRepo.GetByName(organizationName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -204,7 +204,7 @@ func (h *OrganizationMembershipHandlerV2) Create(c *gin.Context) {
 	// Get organization
 	org, err := h.orgRepo.GetByName(organizationName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 

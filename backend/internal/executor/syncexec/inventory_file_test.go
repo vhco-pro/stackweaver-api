@@ -3,6 +3,7 @@
 package syncexec
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -39,7 +40,6 @@ func TestInventoryFile(t *testing.T) {
 			writeFile(t, repo, "hosts.ini", "#!/bin/sh\necho {}\n")
 			chmodX(t, filepath.Join(repo, "hosts.ini"))
 		}},
-		{name: "directory", path: "prod", refused: "regular file"},
 		{name: "git's own files", path: ".git/config", refused: ".git"},
 		{name: "path outside", path: "../outside/secret", refused: "leaves"},
 		{name: "missing", path: "none", refused: "not found"},
@@ -54,7 +54,7 @@ func TestInventoryFile(t *testing.T) {
 			if tc.prepare != nil {
 				tc.prepare(t, repo)
 			}
-			_, err := inventoryFile(repo, tc.path)
+			_, err := inventoryFiles(repo, tc.path, io.Discard)
 			if tc.refused == "" && err != nil {
 				t.Fatalf("refused: %v", err)
 			}

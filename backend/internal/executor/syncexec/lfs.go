@@ -20,8 +20,8 @@ import (
 const maxLFSPointer = 1 << 10
 
 // lfsPointerRe matches a whole Git LFS pointer file: the version, extensions if any, the object and its
-// size.
-var lfsPointerRe = regexp.MustCompile(`^version https://git-lfs\.github\.com/spec/v1\n(?:ext-[0-9]-[^\n]+\n)*oid sha256:[0-9a-f]{64}\nsize [0-9]+\n?$`)
+// size. Its lines end in LF or CRLF, as Git LFS reads them.
+var lfsPointerRe = regexp.MustCompile(`^version https://git-lfs\.github\.com/spec/v1\r?\n(?:ext-[0-9]-[^\n]+\n)*oid sha256:[0-9a-f]{64}\r?\nsize [0-9]+(?:\r?\n)?$`)
 
 // lfsPointers counts the Git LFS pointers among the files that a capture holds or parses (#1628, D6).
 type lfsPointers int
@@ -60,8 +60,19 @@ func reportLFSPointers(out io.Writer, count int) {
 // varsExtensions are those of the variable files Ansible reads, in the order it looks for them.
 var varsExtensions = []string{"", ".yml", ".yaml", ".json"}
 
+// refusePointers fails for a file of an inventory that is a Git LFS pointer.
+func refusePointers(files []sourceFile) error {
+	for _, f := range files {
+		if len(f.content) <= maxLFSPointer && lfsPointerRe.Match(f.content) {
+			return fmt.Errorf("The inventory file %s is a Git LFS pointer; LFS content is not fetched.", f.name) //nolint:staticcheck,revive // the sentence a person reads
+		}
+	}
+	return nil
+}
+
 // inventoryPointers counts the Git LFS pointers among the variable files that ansible-inventory reads
-// beside the inventory file rel of the clone at dir. It fails when that file is a pointer itself. It
+// beside the inventory file rel of the clone at dir, or in the inventory directory rel. It fails when the
+// file is a pointer itself; refusePointers looks at the files of a directory. It
 // runs before the inventory is parsed, so a file for a group or host that the inventory turns out not to
 // have counts too. A file counts once, however many links lead to it.
 func inventoryPointers(ctx context.Context, dir, rel string) (int, error) {
@@ -72,14 +83,18 @@ func inventoryPointers(ctx context.Context, dir, rel string) (int, error) {
 	defer func() { _ = root.Close() }()
 	v := varsFiles{paths: newRepoPaths(root), seen: map[string]bool{}}
 	rel = path.Clean(filepath.ToSlash(rel))
-	if err := v.visit(ctx, rel); err != nil {
-		return 0, fmt.Errorf("reading the inventory file: %w", err)
+	beside := rel
+	if !v.isDir(rel) {
+		beside = path.Dir(rel)
+		if err := v.visit(ctx, rel); err != nil {
+			return 0, fmt.Errorf("reading the inventory file: %w", err)
+		}
 	}
 	if v.pointers > 0 {
 		return 0, errors.New("The inventory file is a Git LFS pointer; LFS content is not fetched.") //nolint:staticcheck,revive // the sentence a person reads
 	}
 	for _, vars := range []string{"group_vars", "host_vars"} {
-		if err := v.top(ctx, path.Join(path.Dir(rel), vars), vars == "host_vars"); err != nil {
+		if err := v.top(ctx, path.Join(beside, vars), vars == "host_vars"); err != nil {
 			return 0, fmt.Errorf("reading the inventory's variables: %w", err)
 		}
 	}

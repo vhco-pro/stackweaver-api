@@ -212,7 +212,7 @@ func (h *StateVersionHandlerV2) ListByWorkspace(c *gin.Context) {
 	// Verify workspace exists and get project ID
 	workspace, err := h.workspaceRepo.GetByID(workspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 
@@ -288,7 +288,7 @@ func (h *StateVersionHandlerV2) CurrentStateVersion(c *gin.Context) {
 
 	workspace, err := h.workspaceRepo.GetByID(workspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 
@@ -353,14 +353,14 @@ func (h *StateVersionHandlerV2) Get(c *gin.Context) {
 
 	version, err := h.stateVersionRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "State version not found")
+		jsonapi.WriteLookupError(c, err, "State version not found")
 		return
 	}
 
 	// Get workspace for permission check
 	workspace, err := h.workspaceRepo.GetByID(version.WorkspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 
@@ -396,13 +396,13 @@ func (h *StateVersionHandlerV2) Download(c *gin.Context) {
 
 	version, err := h.stateVersionRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "State version not found")
+		jsonapi.WriteLookupError(c, err, "State version not found")
 		return
 	}
 
 	workspace, err := h.workspaceRepo.GetByID(version.WorkspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 
@@ -497,14 +497,14 @@ func (h *StateVersionHandlerV2) GetOutputs(c *gin.Context) {
 
 	version, err := h.stateVersionRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "State version not found")
+		jsonapi.WriteLookupError(c, err, "State version not found")
 		return
 	}
 
 	// Get workspace for permission check
 	workspace, err := h.workspaceRepo.GetByID(version.WorkspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 
@@ -544,7 +544,7 @@ func (h *StateVersionHandlerV2) CurrentStateVersionOutputs(c *gin.Context) {
 	}
 	workspace, err := h.workspaceRepo.GetByID(workspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 	user, err := h.authService.GetUserFromContext(c)
@@ -584,7 +584,7 @@ func (h *StateVersionHandlerV2) CurrentStateVersionResources(c *gin.Context) {
 	}
 	workspace, err := h.workspaceRepo.GetByID(workspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 	user, err := h.authService.GetUserFromContext(c)
@@ -813,7 +813,7 @@ func (h *StateVersionHandlerV2) GetOutput(c *gin.Context) {
 	}
 	workspace, err := h.workspaceRepo.GetByID(output.StateVersion.WorkspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "State version output not found")
+		jsonapi.WriteLookupError(c, err, "State version output not found")
 		return
 	}
 
@@ -850,7 +850,7 @@ func (h *StateVersionHandlerV2) Create(c *gin.Context) {
 	// Verify workspace exists
 	workspace, err := h.workspaceRepo.GetByID(workspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 
@@ -1136,7 +1136,7 @@ func (h *StateVersionHandlerV2) RemoveResource(c *gin.Context) {
 	// Verify workspace exists and get project ID
 	workspace, err := h.workspaceRepo.GetByID(workspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 
@@ -1215,14 +1215,14 @@ func (h *StateVersionHandlerV2) Delete(c *gin.Context) {
 	// Get state version
 	version, err := h.stateVersionRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "State version not found")
+		jsonapi.WriteLookupError(c, err, "State version not found")
 		return
 	}
 
 	// Get workspace for permission check
 	workspace, err := h.workspaceRepo.GetByID(version.WorkspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 

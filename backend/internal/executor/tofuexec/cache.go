@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/michielvha/logger"
@@ -241,29 +242,44 @@ func (u *cacheUse) report() *runnercontract.CacheManifest {
 
 // providerInstallation is the CLI configuration's provider_installation block: the cached
 // providers from the packed filesystem mirror, every other one from the network mirror or its
-// registry.
-func providerInstallation(networkMirror, fsMirror string, include []string) string {
-	if fsMirror == "" || len(include) == 0 {
-		if networkMirror == "" {
-			return ""
-		}
+// registry. own are the hosts of the platform's own registry, whose providers no public mirror has,
+// so they come from there beside a network mirror.
+func providerInstallation(networkMirror, fsMirror string, include, own []string) string {
+	if fsMirror == "" {
+		include = nil
+	}
+	if networkMirror == "" && len(include) == 0 {
+		return ""
+	}
+	if networkMirror != "" && len(include) == 0 && len(own) == 0 {
 		return executor.NetworkMirrorCLIConfig(networkMirror)
 	}
-	quoted := make([]string, len(include))
-	for i, p := range include {
-		quoted[i] = fmt.Sprintf("%q", p)
+	list := func(patterns []string) string {
+		quoted := make([]string, len(patterns))
+		for i, p := range patterns {
+			quoted[i] = fmt.Sprintf("%q", p)
+		}
+		return "[" + strings.Join(quoted, ", ") + "]"
 	}
-	list := "[" + strings.Join(quoted, ", ") + "]"
 	var b strings.Builder
 	b.WriteString("provider_installation {\n")
-	fmt.Fprintf(&b, "  filesystem_mirror {\n    path    = %q\n    include = %s\n  }\n", fsMirror, list)
-	if networkMirror != "" {
-		if !strings.HasSuffix(networkMirror, "/") {
-			networkMirror += "/"
-		}
-		fmt.Fprintf(&b, "  network_mirror {\n    url     = %q\n    exclude = %s\n  }\n", networkMirror, list)
-	} else {
-		fmt.Fprintf(&b, "  direct {\n    exclude = %s\n  }\n", list)
+	if len(include) > 0 {
+		fmt.Fprintf(&b, "  filesystem_mirror {\n    path    = %q\n    include = %s\n  }\n", fsMirror, list(include))
+	}
+	if networkMirror == "" {
+		fmt.Fprintf(&b, "  direct {\n    exclude = %s\n  }\n}\n", list(include))
+		return b.String()
+	}
+	if !strings.HasSuffix(networkMirror, "/") {
+		networkMirror += "/"
+	}
+	var registries []string
+	for _, host := range own {
+		registries = append(registries, host+"/*/*")
+	}
+	fmt.Fprintf(&b, "  network_mirror {\n    url     = %q\n    exclude = %s\n  }\n", networkMirror, list(slices.Concat(include, registries)))
+	if len(registries) > 0 {
+		fmt.Fprintf(&b, "  direct {\n    include = %s\n    exclude = %s\n  }\n", list(registries), list(include))
 	}
 	b.WriteString("}\n")
 	return b.String()

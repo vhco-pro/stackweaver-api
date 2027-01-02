@@ -395,10 +395,10 @@ type ProjectRelationships struct {
 	TagBindings          any                  `json:"tag-bindings,omitempty"`
 }
 
-// TeamWorkspacePermissions is the custom-permissions block of a team-workspaces resource;
-// every member is emitted, with TFE's defaults filled for unset fields.
+// TeamWorkspacePermissions describes the permissions on a workspace grant. A custom grant
+// without a stored runs permission omits that field.
 type TeamWorkspacePermissions struct {
-	Runs             string `json:"runs"`
+	Runs             string `json:"runs,omitempty"`
 	Variables        string `json:"variables"`
 	StateVersions    string `json:"state-versions"`
 	SentinelMocks    string `json:"sentinel-mocks"`
@@ -406,11 +406,10 @@ type TeamWorkspacePermissions struct {
 	RunTasks         bool   `json:"run-tasks"`
 }
 
-// TeamWorkspaceAccessAttributes: "custom" + permissions when any custom field is set, the
-// fixed level alone otherwise, and {} when neither is stored.
+// TeamWorkspaceAccessAttributes puts the permission fields beside the access level, as go-tfe expects.
 type TeamWorkspaceAccessAttributes struct {
-	Access      string                    `json:"access,omitempty"`
-	Permissions *TeamWorkspacePermissions `json:"permissions,omitempty"`
+	Access string `json:"access"`
+	TeamWorkspacePermissions
 }
 
 // TeamAndWorkspaceRelationships is the fixed relation pair of a team-workspaces resource.
@@ -428,7 +427,7 @@ type TeamProjectProjectAccess struct {
 
 // TeamProjectWorkspaceAccess is the workspace-access block of a team-projects resource.
 type TeamProjectWorkspaceAccess struct {
-	Runs          string `json:"runs"`
+	Runs          string `json:"runs,omitempty"`
 	SentinelMocks string `json:"sentinel-mocks"`
 	StateVersions string `json:"state-versions"`
 	Variables     string `json:"variables"`
@@ -745,15 +744,21 @@ type DashboardOperationsDocument struct {
 // ActivityAttributes is one audit-log row. The five id members are omitted rather than
 // nulled when the event had no such parent, which is what the map did.
 type ActivityAttributes struct {
-	Action         string              `json:"action"`
-	ResourceType   string              `json:"resource_type"`
-	Details        models.AuditDetails `json:"details"`
-	CreatedAt      string              `json:"created_at"`
-	ResourceID     string              `json:"resource_id,omitempty"`
-	UserID         string              `json:"user_id,omitempty"`
-	OrganizationID string              `json:"organization_id,omitempty"`
-	ProjectID      string              `json:"project_id,omitempty"`
-	WorkspaceID    string              `json:"workspace_id,omitempty"`
+	Action       string              `json:"action"`
+	ResourceType string              `json:"resource_type"`
+	Details      models.AuditDetails `json:"details"`
+	CreatedAt    string              `json:"created_at"`
+	ResourceID   string              `json:"resource_id,omitempty"`
+	UserID       string              `json:"user_id,omitempty"`
+	ActorType    string              `json:"actor_type,omitempty" doc:"The recorded kind of actor. Omitted when unavailable."`
+	// ActorName, ActorEmail and ActorFormerMember say who acted, as far as the caller may see the
+	// organization's members (ActivityHandlerV2.activityResources).
+	ActorName         string `json:"actor_name,omitempty" doc:"The name of the person who acted or, for an organization owner, of the organization, project or team key. Omitted when the caller may not see it or none is set."`
+	ActorEmail        string `json:"actor_email,omitempty" doc:"The email address of the person who acted. Omitted when the caller may not see it."`
+	ActorFormerMember bool   `json:"actor_former_member,omitempty" doc:"True when the person who acted is not in the organization any more. Only for a caller who may see its members."`
+	OrganizationID    string `json:"organization_id,omitempty"`
+	ProjectID         string `json:"project_id,omitempty"`
+	WorkspaceID       string `json:"workspace_id,omitempty"`
 	// PreChain is true for an event from before the audit hash chain (the legacy table), false for
 	// one in it.
 	PreChain bool `json:"pre-chain"`

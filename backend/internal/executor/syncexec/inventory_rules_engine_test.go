@@ -9,6 +9,7 @@ package syncexec
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -187,10 +188,18 @@ func TestInventoryRules_Closed(t *testing.T) {
 func TestInventoryRules_Key(t *testing.T) {
 	needAnsibleInventory(t)
 	const groups = "plugin: ansible.builtin.generator\nlayers:\n  a: [env, file]\n"
+	// Each list holds the one before nine times.
+	aliases := "a0: &a0 [x]\n"
+	for i := 1; i < 12; i++ {
+		aliases += fmt.Sprintf("a%d: &a%d [%s*a%d]\n", i, i, strings.Repeat(fmt.Sprintf("*a%d, ", i-1), 8), i-1)
+	}
 	for name, c := range map[string]struct{ configuration, want string }{
-		"a word elsewhere": {groups + "hosts:\n  parents:\n    - name: env\n  name: \"{{ lookup('env', 'A') }}\"\n", "rules.yml, key hosts.name: the lookup env"},
-		"no place":         {groups + "hosts:\n  name: \"{{ lookup('e' ~ 'nv', 'A') }}\"\n", "rules.yml or a variable it uses: the lookup env"},
-		"two places":       {groups + "hosts:\n  parents:\n    - name: \"{{ lookup('env', 'A') }}\"\n  name: \"{{ lookup('env', 'A') }}\"\n", "rules.yml: the lookup env"},
+		"a word elsewhere":          {groups + "hosts:\n  parents:\n    - name: env\n  name: \"{{ lookup('env', 'A') }}\"\n", "rules.yml, key hosts.name: the lookup env"},
+		"no place":                  {groups + "hosts:\n  name: \"{{ lookup('e' ~ 'nv', 'A') }}\"\n", "rules.yml or a variable it uses: the lookup env"},
+		"two places":                {groups + "hosts:\n  parents:\n    - name: \"{{ lookup('env', 'A') }}\"\n  name: \"{{ lookup('env', 'A') }}\"\n", "rules.yml: the lookup env"},
+		"an alias of it":            {groups + "hosts:\n  parents:\n    - &a {name: \"{{ lookup('env', 'A') }}\"}\n    - *a\n  name: x\n", "rules.yml, key hosts.parents.0.name: the lookup env"},
+		"many aliases":              {groups + "hosts:\n  name: \"{{ lookup('env', 'A') }}\"\n" + aliases, "rules.yml, key hosts.name: the lookup env"},
+		"an alias of what holds it": {groups + "hosts:\n  name: \"{{ lookup('env', 'A') }}\"\nnotes: &a [*a]\n", "rules.yml, key hosts.name: the lookup env"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, stderr, err := syncRules(t, "rules.yml", c.configuration)
@@ -495,5 +504,37 @@ if __name__ == "__main__":
 	out, err := cmd.Output()
 	if err != nil || string(out) != "undecided: []\nthreads: [1, 2]\n" {
 		t.Errorf("%v, printed:\n%s\n%s", err, out, stderr.String())
+	}
+}
+
+// An expression in a constructed file of a directory runs in the process that has the credential of the
+// cloud file beside it, and cannot read it (#1320, AC-05).
+func TestInventoryRules_BesideACredential(t *testing.T) {
+	needAnsibleInventory(t)
+	const secret = "canary-credential" //nolint:gosec // G101: a test value
+	dir := t.TempDir()
+	for name, expression := range map[string]string{
+		"variable": `lookup('env', 'AWS_SECRET_ACCESS_KEY')`,
+		"process":  `lookup('file', '/proc/self/environ')`,
+		"path":     `"'$AWS_SECRET_ACCESS_KEY' | expandvars"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			writeFile(t, dir, "00-hosts", "h1\n")
+			writeFile(t, dir, "10-groups.yml", constructed(expression))
+			writeFile(t, dir, "20-cloud.aws_ec2.yml", "plugin: amazon.aws.aws_ec2\nregions: [eu-west-1]\n")
+			env := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "ANSIBLE_HOME=" + filepath.Join(dir, ".ansible"), "AWS_EC2_METADATA_DISABLED=true"}
+			var args []string
+			for _, file := range []string{"00-hosts", "10-groups.yml", "20-cloud.aws_ec2.yml"} {
+				args = append(args, "-i", filepath.Join(dir, file))
+			}
+			inventory, stderr, err := RunAnsibleInventory(t.Context(), append(args, "--list", "--export"), InventoryCommandEnv(env, []string{"AWS_ACCESS_KEY_ID=key", "AWS_SECRET_ACCESS_KEY=" + secret}), &bytes.Buffer{})
+			if text := fmt.Sprint(inventory) + stderr; strings.Contains(text, secret) {
+				t.Errorf("the sync shows the credential:\n%s", text)
+			}
+			inJobImage(t, "an older Ansible refuses lookups itself")
+			if err == nil || !strings.Contains(stderr, "10-groups.yml, key compose.answer") {
+				t.Errorf("the sync ended with %v, want the expression refused:\n%s", err, stderr)
+			}
+		})
 	}
 }

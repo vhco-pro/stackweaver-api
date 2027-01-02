@@ -354,12 +354,34 @@ func formatTeamOrganizationAccess(a *models.TeamOrganizationAccess) TeamOrganiza
 	return orgAccess
 }
 
+// organizationProjectAccessError allows existing unpaired grants to stay when their effective
+// project and workspace permissions are untouched by the edit.
+func organizationProjectAccessError(before, after models.TeamOrganizationAccess) string {
+	before.ReadProjects = before.ReadProjects || before.ManageProjects
+	before.ReadWorkspaces = before.ReadWorkspaces || before.ManageWorkspaces
+	after.ReadProjects = after.ReadProjects || after.ManageProjects
+	after.ReadWorkspaces = after.ReadWorkspaces || after.ManageWorkspaces
+	if before.ManageProjects == after.ManageProjects && before.ReadProjects == after.ReadProjects &&
+		before.ManageWorkspaces == after.ManageWorkspaces && before.ReadWorkspaces == after.ReadWorkspaces {
+		return ""
+	}
+	if after.ManageProjects && !after.ManageWorkspaces {
+		return "manage-projects requires manage-workspaces"
+	}
+	if after.ReadProjects && !after.ReadWorkspaces {
+		return "read-projects requires read-workspaces"
+	}
+	return ""
+}
+
 func formatTeamResponse(team *repository.TeamWithSSOProvider) *TeamResource {
 	visibility := team.Visibility
 	if visibility == "" {
 		visibility = "secret" // TFE default is "secret", not "organization"
 	}
 
+	// The flags as stored, also where one includes another: the tfe provider compares each with what it
+	// sent, so an included Read reported as on would be drift.
 	orgAccess := formatTeamOrganizationAccess(team.OrganizationAccess)
 
 	usersData := make([]jsonapi.ResourceID, len(team.Members))
@@ -436,18 +458,12 @@ func (h *TeamHandlerV2) requireOrgMembership(c *gin.Context, orgID uuid.UUID, mi
 	return user.ID, true
 }
 
-// teamVisible reports whether the caller may read team, and answers a team the caller does not
-// see as one that does not exist (team_access_visibility.go).
-func (h *TeamHandlerV2) teamVisible(c *gin.Context, userID uuid.UUID, team *models.Team) bool {
-	return teamVisibleTo(c, h.rbacService, userID, team)
-}
-
 func (h *TeamHandlerV2) List(c *gin.Context) {
 	orgName := c.Param("name")
 
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -495,7 +511,7 @@ func (h *TeamHandlerV2) Get(c *gin.Context) {
 
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -504,12 +520,8 @@ func (h *TeamHandlerV2) Get(c *gin.Context) {
 		return
 	}
 
-	team, err := h.teamRepo.GetByNameWithSSOProvider(org.ID, teamName)
-	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Team not found")
-		return
-	}
-	if !h.teamVisible(c, userID, &team.Team) {
+	team, ok := visibleTeamByName(c, h.rbacService, h.teamRepo, userID, org.ID, teamName)
+	if !ok {
 		return
 	}
 
@@ -534,7 +546,7 @@ func (h *TeamHandlerV2) Create(c *gin.Context) {
 
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -716,6 +728,10 @@ func (h *TeamHandlerV2) judgeOrganizationAccess(c *gin.Context, teamName string,
 		return nil, false
 	}
 	if allowed {
+		if detail := organizationProjectAccessError(before, after); detail != "" {
+			jsonapi.WriteError(c, http.StatusUnprocessableEntity, "Unprocessable Entity", detail)
+			return nil, false
+		}
 		return &after, true
 	}
 	if same {
@@ -739,17 +755,13 @@ func (h *TeamHandlerV2) Update(c *gin.Context) {
 
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
-	team, err := h.teamRepo.GetByName(org.ID, teamName)
-	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Team not found")
-		return
-	}
 	// Changing a team takes seeing it (team_access_visibility.go).
-	if !h.teamVisible(c, user.ID, team) {
+	team, ok := visibleTeamByName(c, h.rbacService, h.teamRepo, user.ID, org.ID, teamName)
+	if !ok {
 		return
 	}
 
@@ -760,7 +772,7 @@ func (h *TeamHandlerV2) Update(c *gin.Context) {
 		return
 	}
 
-	h.update(c, user, org, team, false)
+	h.update(c, user, org, &team.Team, false)
 }
 
 // update serves both PATCH routes once the team is resolved and the caller is known to manage teams.
@@ -769,9 +781,9 @@ func (h *TeamHandlerV2) Update(c *gin.Context) {
 // its organization access are saved together. A request addressed by a name that another update
 // changed meanwhile lands on the team that had the name when the request arrived.
 //
-// The locked transaction holds one pooled connection, so nothing inside it asks the pool for
-// another (#1212): who the caller is to the organization is asked before it begins, and the
-// duplicate-name read runs on the transaction.
+// What the caller may do is judged under the lock too, so a right that was taken away while the request
+// waited is gone. The locked transaction holds one pooled connection, so everything inside it runs on
+// that transaction and nothing asks the pool for another (#1212).
 func (h *TeamHandlerV2) update(c *gin.Context, user *models.User, org *models.Organization, resolved *models.Team, byID bool) {
 	teamID := resolved.ID
 	var data teamUpdateData
@@ -799,30 +811,6 @@ func (h *TeamHandlerV2) update(c *gin.Context, user *models.User, org *models.Or
 	}
 	attrs := data.Attributes
 
-	// Asked now, answered inside the lock. System team names never change hands, so the team is
-	// the owners team under the lock exactly when it was at resolution.
-	isOwner := false
-	if resolved.Name == models.TeamNameOwners {
-		owner, err := h.rbacService.IsOrgOwner(c.Request.Context(), user.ID, org.ID)
-		if err != nil {
-			jsonapi.WriteError(c, http.StatusInternalServerError, "Internal Server Error", "Failed to check permissions")
-			return
-		}
-		isOwner = owner
-	}
-	var mayChangeAccess bool
-	var accessErr error
-	if attrs.OrganizationAccess != nil {
-		mayChangeAccess, accessErr = h.rbacService.CheckOrgManageOrganizationAccess(c.Request.Context(), user.ID, org.ID)
-	}
-
-	// Check whether the caller would still see the team when its visibility changes.
-	viewer, viewerErr := newTeamViewer(c.Request.Context(), h.rbacService, user.ID, org.ID)
-	if viewerErr != nil {
-		jsonapi.WriteError(c, http.StatusInternalServerError, "Internal Server Error", "Failed to resolve team visibility")
-		return
-	}
-
 	providers, err := h.teamRepo.SSOProviders([]uuid.UUID{teamID})
 	if err != nil {
 		jsonapi.WriteError(c, http.StatusInternalServerError, "Internal Server Error", "Failed to retrieve the team")
@@ -833,9 +821,28 @@ func (h *TeamHandlerV2) update(c *gin.Context, user *models.User, org *models.Or
 	// A value the request sends back as it was read is not a change, so a save of the whole form
 	// keeps what another update committed while this one waited for the team.
 	err = h.teamRepo.WithContext(c.Request.Context()).EditLocked(teamID, func(tx *gorm.DB, team *models.Team, provider *string) error {
-		locked := repository.NewTeamRepository(tx)
+		ctx := c.Request.Context()
+		locked, permissions := repository.NewTeamRepository(tx), h.rbacService.On(tx)
+		viewer, err := newTeamViewer(ctx, permissions, user.ID, org.ID)
+		if err != nil {
+			return fmt.Errorf("resolving team visibility: %w", err)
+		}
 		if !viewer.sees(team) {
 			return gorm.ErrRecordNotFound
+		}
+		mayManage, err := permissions.CheckOrgManageTeams(ctx, user.ID, org.ID)
+		if err != nil {
+			return fmt.Errorf("checking the team management permission: %w", err)
+		}
+		if !mayManage {
+			jsonapi.WriteError(c, http.StatusForbidden, "Forbidden", "Only organization admins can update teams")
+			return errAnswered
+		}
+		isOwner := false
+		if team.Name == models.TeamNameOwners {
+			if isOwner, err = permissions.IsOrgOwner(ctx, user.ID, org.ID); err != nil {
+				return fmt.Errorf("checking organization ownership: %w", err)
+			}
 		}
 		if !allowOwnersTeamUpdate(c, team, isOwner) {
 			return errAnswered
@@ -853,7 +860,7 @@ func (h *TeamHandlerV2) update(c *gin.Context, user *models.User, org *models.Or
 
 		// The access edit compares the grants the caller read with the committed grants.
 		editedAccess, ok := h.judgeOrganizationAccess(c, team.Name, resolved.OrganizationAccess, attrs.OrganizationAccess,
-			func() (bool, error) { return mayChangeAccess, accessErr })
+			func() (bool, error) { return permissions.CheckOrgManageOrganizationAccess(ctx, user.ID, org.ID) })
 		if !ok {
 			return errAnswered
 		}
@@ -963,17 +970,13 @@ func (h *TeamHandlerV2) Delete(c *gin.Context) {
 
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
-	team, err := h.teamRepo.GetByName(org.ID, teamName)
-	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Team not found")
-		return
-	}
 	// Changing a team takes seeing it (team_access_visibility.go).
-	if !h.teamVisible(c, user.ID, team) {
+	team, ok := visibleTeamByName(c, h.rbacService, h.teamRepo, user.ID, org.ID, teamName)
+	if !ok {
 		return
 	}
 
@@ -1008,30 +1011,17 @@ func (h *TeamHandlerV2) GetByID(c *gin.Context) {
 		return
 	}
 
-	team, err := h.teamRepo.GetByIDWithSSOProvider(teamID)
-	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Team not found")
-		return
-	}
-
-	// Get organization name for response formatting
-	org, err := h.orgRepo.GetByID(team.OrganizationID)
-	if err != nil {
-		jsonapi.WriteError(c, http.StatusInternalServerError, "Internal Server Error", "Failed to retrieve organization")
-		return
-	}
-
-	// Read by its id, a team the caller does not see does not exist: one of another organization,
-	// or a secret one of their own.
 	user, err := h.authService.GetUserFromContext(c)
 	if err != nil {
 		jsonapi.WriteError(c, http.StatusUnauthorized, "Unauthorized", "Authentication required")
 		return
 	}
 	userID := user.ID
-	if !h.teamVisible(c, userID, &team.Team) {
+	team, ok := visibleTeamByID(c, h.rbacService, h.teamRepo, userID, teamID)
+	if !ok {
 		return
 	}
+	orgID := team.OrganizationID
 
 	// Parse include options
 	includeParam := c.Query("include")
@@ -1051,7 +1041,7 @@ func (h *TeamHandlerV2) GetByID(c *gin.Context) {
 	}
 
 	// Calculate permissions
-	permissions := h.calculateTeamPermissions(c.Request.Context(), userID, org.ID, team.Name)
+	permissions := h.calculateTeamPermissions(c.Request.Context(), userID, orgID, team.Name)
 	teamResp := formatTeamResponse(team)
 	teamResp.Attributes.Permissions = permissions
 
@@ -1113,7 +1103,7 @@ func (h *TeamHandlerV2) GetByID(c *gin.Context) {
 		})
 		// Add to included resources only if requested
 		if includeOrgMemberships {
-			membershipData := formatOrganizationMembershipResponse(&orgMember, org.Name)
+			membershipData := formatOrganizationMembershipResponse(&orgMember, team.Organization.Name)
 			included = append(included, membershipData)
 		}
 	}
@@ -1170,13 +1160,9 @@ func (h *TeamHandlerV2) UpdateByID(c *gin.Context) {
 		return
 	}
 
-	team, err := h.teamRepo.GetByID(teamID)
-	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Team not found")
-		return
-	}
 	// Changing a team takes seeing it (team_access_visibility.go).
-	if !h.teamVisible(c, user.ID, team) {
+	team, ok := visibleTeamByID(c, h.rbacService, h.teamRepo, user.ID, teamID)
+	if !ok {
 		return
 	}
 
@@ -1194,7 +1180,7 @@ func (h *TeamHandlerV2) UpdateByID(c *gin.Context) {
 		return
 	}
 
-	h.update(c, user, org, team, true)
+	h.update(c, user, org, &team.Team, true)
 }
 
 // DeleteByID deletes a team by ID (TFE-compatible)
@@ -1213,13 +1199,9 @@ func (h *TeamHandlerV2) DeleteByID(c *gin.Context) {
 		return
 	}
 
-	team, err := h.teamRepo.GetByID(teamID)
-	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Team not found")
-		return
-	}
 	// Changing a team takes seeing it (team_access_visibility.go).
-	if !h.teamVisible(c, user.ID, team) {
+	team, ok := visibleTeamByID(c, h.rbacService, h.teamRepo, user.ID, teamID)
+	if !ok {
 		return
 	}
 

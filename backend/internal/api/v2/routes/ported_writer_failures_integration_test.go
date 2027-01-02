@@ -350,6 +350,15 @@ func TestPortedDeleteRaces(t *testing.T) {
 		})
 	}
 
+	// The organization above is retired by now, and a key needs one that its owner belongs to.
+	if w := f.send(t, http.MethodPost, "/api/v2/organizations", `{"data":{"type":"organizations","attributes":{"name":"`+orgName+`-keys","email":"races@test.local"}}}`); w.Code != http.StatusCreated {
+		t.Fatalf("creating the keys' organization: %d %s", w.Code, w.Body.String())
+	}
+	var live models.Organization
+	if err := f.db.Take(&live, "name = ?", orgName+"-keys").Error; err != nil {
+		t.Fatal(err)
+	}
+	keyScopes := []string{"org:" + live.ID.String() + ":write"}
 	for _, tc := range []struct {
 		label      string
 		read, want int
@@ -358,7 +367,7 @@ func TestPortedDeleteRaces(t *testing.T) {
 		{"after the service reads the key", 2, http.StatusNoContent},
 	} {
 		t.Run(tc.label, func(t *testing.T) {
-			key, _, err := f.keys.CreateUserToken(f.user.ID, "raced key", nil)
+			key, _, err := f.keys.CreateAPIKey(f.user.ID, "raced key", keyScopes, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

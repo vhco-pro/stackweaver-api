@@ -80,6 +80,26 @@ func (f *fakeAPI) serve(t *testing.T) *httptest.Server {
 	return srv
 }
 
+func TestOutputStreamReportsAnOversizedJSONLine(t *testing.T) {
+	var output strings.Builder
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req runnercontract.JobOutputRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+			return
+		}
+		output.WriteString(req.Output)
+	}))
+	t.Cleanup(srv.Close)
+	stream := &outputStream{ctx: t.Context(), client: executor.NewClient(srv.URL, "tok", "r1"), jobID: runnercontract.WorkItemPrefix + "test"}
+	_, _ = stream.Write([]byte("before\n" + strings.Repeat("\"", 3<<20) + "\nafter\n"))
+	stream.Close(t.Context())
+	got := output.String()
+	if !strings.HasPrefix(got, "before\n") || !strings.Contains(got, "omitted") || !strings.HasSuffix(got, "\nafter\n") {
+		t.Errorf("received %.120q, want before, an omission notice and after", got)
+	}
+}
+
 func TestExecute_PlaybookSnapshot(t *testing.T) {
 	t.Parallel()
 	const token = "tok-snapshot-0123456789" //nolint:gosec // G101: a test value

@@ -1,0 +1,16 @@
+{
+  "method": "POST",
+  "path": "/api/v2/workspaces/:id/relationships/team-access",
+  "case": "invalid-permission",
+  "summary": "A permission value is outside its allowed choices.",
+  "status": 422,
+  "body": {
+    "errors": [
+      {
+        "detail": "runs must be one of: read, plan, apply",
+        "status": "422",
+        "title": "Unprocessable Entity"
+      }
+    ]
+  }
+}

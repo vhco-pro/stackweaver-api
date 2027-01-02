@@ -689,6 +689,40 @@ func TestVarsetAuthz_UnreadableByOrganizationName(t *testing.T) {
 	}
 }
 
+func TestVarsetLookupFailureRespectsScope(t *testing.T) {
+	f := setupVarsetAuthz(t)
+	const hook = "test:varset_project_unavailable"
+	if err := f.db.Callback().Query().Before("gorm:query").Register(hook, func(tx *gorm.DB) {
+		if tx.Statement.Table == "projects" {
+			_ = tx.AddError(errors.New("project query unavailable"))
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := f.db.Callback().Query().Remove(hook); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	var other models.Organization
+	if err := f.db.Joins("JOIN organization_members m ON m.organization_id = organizations.id AND m.user_id = ?", f.outsider.ID).First(&other).Error; err != nil {
+		t.Fatal(err)
+	}
+	base := "/organizations/" + other.Name + "/varsets/"
+	hidden, hiddenBody := varsetAnswer(t, f, http.MethodGet, base+f.projVarset, "", f.outsider.ID)
+	missing, missingBody := varsetAnswer(t, f, http.MethodGet, base+"varset-none", "", f.outsider.ID)
+	if missing != http.StatusNotFound || hidden != missing || hiddenBody != missingBody {
+		t.Errorf("foreign set: HTTP %d %s, absent: HTTP %d %s", hidden, hiddenBody, missing, missingBody)
+	}
+
+	body := `{"data":{"type":"varsets","attributes":{"name":"lookup-test"},"relationships":{"parent":{"data":{"type":"projects","id":"` + f.projA.ID.String() + `"}}}}}`
+	code, response := varsetAnswer(t, f, http.MethodPost, "/organizations/"+f.orgName+"/varsets", body, f.owner.ID)
+	if code != http.StatusServiceUnavailable {
+		t.Errorf("creating a set with an unavailable parent lookup: HTTP %d %s, want 503", code, response)
+	}
+}
+
 // A set gets the owner its request names, and the answer names that owner. A request whose owner
 // cannot be used is refused: creating an organization-owned set instead would let the set reach
 // further than the caller asked.

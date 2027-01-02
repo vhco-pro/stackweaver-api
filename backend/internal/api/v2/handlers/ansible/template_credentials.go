@@ -33,7 +33,7 @@ func (h *PlaybookHandler) resolveTemplateForCredentialOp(c *gin.Context, permiss
 	}
 	template, err := h.templateRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Job template not found")
+		jsonapi.WriteLookupError(c, err, "Job template not found")
 		return nil
 	}
 	user, err := h.authService.GetUserFromContext(c)

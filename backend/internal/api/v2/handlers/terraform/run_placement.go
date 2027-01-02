@@ -75,14 +75,16 @@ func (h *RunHandlerV2) GetPlacement(c *gin.Context) {
 			doc.Attributes.BlockedByRun = pos.Blocker
 		}
 	}
-	next := writes && doc.Attributes.QueueReason != placement.QueueReasonWorkspaceLocked && doc.Attributes.BlockedByRun == ""
-	if next || run.HoldsState && run.Status != models.RunStatusApplying {
+	if writes && doc.Attributes.QueueReason != placement.QueueReasonWorkspaceLocked || run.HoldsState && run.Status != models.RunStatusApplying {
 		hold, err := h.runRepo.EndedApplyHold(c.Request.Context(), run.WorkspaceID)
 		if err != nil {
 			jsonapi.WriteErrorNoDetail(c, http.StatusInternalServerError, "Could not read what holds the workspace")
 			return
 		}
-		doc.Attributes = placement.WithApplyHold(doc.Attributes, hold)
+		// The queue names an ended apply as the run before this one. The hold also says why it waits and until when.
+		if before := doc.Attributes.BlockedByRun; before == "" || hold != nil && hold.RunID == before {
+			doc.Attributes = placement.WithApplyHold(doc.Attributes, hold)
+		}
 	}
 	jsonapi.WriteDocument(c, http.StatusOK, doc)
 }

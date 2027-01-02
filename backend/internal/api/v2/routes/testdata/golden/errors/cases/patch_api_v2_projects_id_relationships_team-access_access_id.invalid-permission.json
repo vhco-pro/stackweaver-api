@@ -1,0 +1,16 @@
+{
+  "method": "PATCH",
+  "path": "/api/v2/projects/:id/relationships/team-access/:access_id",
+  "case": "invalid-permission",
+  "summary": "A permission value is outside its allowed choices.",
+  "status": 422,
+  "body": {
+    "errors": [
+      {
+        "detail": "workspace-access.runs must be one of: read, plan, apply",
+        "status": "422",
+        "title": "Unprocessable Entity"
+      }
+    ]
+  }
+}

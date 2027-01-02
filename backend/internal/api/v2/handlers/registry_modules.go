@@ -65,7 +65,7 @@ func (h *RegistryModuleHandler) ListModules(c *gin.Context) {
 
 	modules, total, err := h.listVisible(c, namespace, provider, "", verified, limit, offset)
 	if err != nil {
-		jsonapi.WriteRegistryLookupError(c, err, "module not found", "failed to list modules")
+		writeModuleListError(c, err)
 		return
 	}
 
@@ -112,7 +112,7 @@ func (h *RegistryModuleHandler) SearchModules(c *gin.Context) {
 
 	modules, total, err := h.listVisible(c, namespace, provider, query, verified, limit, offset)
 	if err != nil {
-		jsonapi.WriteRegistryLookupError(c, err, "module not found", "failed to list modules")
+		writeModuleListError(c, err)
 		return
 	}
 
@@ -128,24 +128,33 @@ func (h *RegistryModuleHandler) SearchModules(c *gin.Context) {
 	c.JSON(http.StatusOK, response)
 }
 
+// Module lists already separate missing namespaces from other failures.
+func writeModuleListError(c *gin.Context, err error) {
+	if jsonapi.LookupNamesNoRecord(err) {
+		jsonapi.WriteRegistryError(c, http.StatusNotFound, "module not found")
+		return
+	}
+	jsonapi.WriteRegistryError(c, http.StatusInternalServerError, "failed to list modules")
+}
+
 // GetModuleVersions handles GET /v1/modules/:namespace/:name/:provider/versions
 func (h *RegistryModuleHandler) GetModuleVersions(c *gin.Context) {
 	namespace := c.Param("namespace")
 	name := c.Param("name")
 	provider := c.Param("provider")
 
-	module, err := h.moduleService.GetModule(namespace, name, provider)
+	module, err := h.moduleService.ResolveModule(c.Request.Context(), namespace, name, provider)
 	if err != nil {
-		writeRegistryMissing(c, h.authService)
+		writeRegistryResourceLookupError(c, h.authService, err)
 		return
 	}
 	if !authorizeRegistryRead(c, h.authService, h.orgRepo, h.orgResolver, module.OrganizationID, false) {
 		return
 	}
 
-	versions, err := h.moduleService.GetModuleVersions(namespace, name, provider)
+	versions, err := h.moduleService.GetModuleVersions(c.Request.Context(), module.ID)
 	if err != nil {
-		jsonapi.WriteRegistryError(c, http.StatusNotFound, "Module not found")
+		jsonapi.WriteRegistryLookupError(c, err, "Module not found")
 		return
 	}
 
@@ -182,9 +191,9 @@ func (h *RegistryModuleHandler) GetModule(c *gin.Context) {
 	name := c.Param("name")
 	provider := c.Param("provider")
 
-	module, err := h.moduleService.GetModule(namespace, name, provider)
+	module, err := h.moduleService.ResolveModule(c.Request.Context(), namespace, name, provider)
 	if err != nil {
-		writeRegistryMissing(c, h.authService)
+		writeRegistryResourceLookupError(c, h.authService, err)
 		return
 	}
 	// AUD-123: every module belongs to an org's private registry - gate on membership.
@@ -192,13 +201,18 @@ func (h *RegistryModuleHandler) GetModule(c *gin.Context) {
 		return
 	}
 
-	latestVersion, err := h.moduleService.GetLatestVersion(namespace, name, provider)
+	latestVersion, err := h.moduleService.GetLatestVersion(c.Request.Context(), module.ID)
 	if err != nil {
-		jsonapi.WriteRegistryError(c, http.StatusNotFound, "No versions found for this module")
+		jsonapi.WriteRegistryLookupError(c, err, "No versions found for this module")
 		return
 	}
 
-	response := formatModuleDetail(module, latestVersion)
+	details, err := h.moduleService.GetModuleDetails(c.Request.Context(), module.ID)
+	if err != nil {
+		jsonapi.WriteRegistryLookupError(c, err, "Module not found")
+		return
+	}
+	response := formatModuleDetail(details, latestVersion)
 	c.JSON(http.StatusOK, response)
 }
 
@@ -209,22 +223,27 @@ func (h *RegistryModuleHandler) GetModuleVersion(c *gin.Context) {
 	provider := c.Param("provider")
 	version := c.Param("version")
 
-	module, err := h.moduleService.GetModule(namespace, name, provider)
+	module, err := h.moduleService.ResolveModule(c.Request.Context(), namespace, name, provider)
 	if err != nil {
-		writeRegistryMissing(c, h.authService)
+		writeRegistryResourceLookupError(c, h.authService, err)
 		return
 	}
 	if !authorizeRegistryRead(c, h.authService, h.orgRepo, h.orgResolver, module.OrganizationID, false) {
 		return
 	}
 
-	moduleVersion, err := h.moduleService.GetModuleVersion(namespace, name, provider, version)
+	moduleVersion, err := h.moduleService.GetModuleVersion(c.Request.Context(), module.ID, version)
 	if err != nil {
-		jsonapi.WriteRegistryError(c, http.StatusNotFound, "Module version not found")
+		jsonapi.WriteRegistryLookupError(c, err, "Module version not found")
 		return
 	}
 
-	response := formatModuleDetail(module, moduleVersion)
+	details, err := h.moduleService.GetModuleDetails(c.Request.Context(), module.ID)
+	if err != nil {
+		jsonapi.WriteRegistryLookupError(c, err, "Module not found")
+		return
+	}
+	response := formatModuleDetail(details, moduleVersion)
 	c.JSON(http.StatusOK, response)
 }
 
@@ -236,9 +255,9 @@ func (h *RegistryModuleHandler) DownloadModule(c *gin.Context) {
 	provider := c.Param("provider")
 	version := c.Param("version")
 
-	module, err := h.moduleService.GetModule(namespace, name, provider)
+	module, err := h.moduleService.ResolveModule(c.Request.Context(), namespace, name, provider)
 	if err != nil {
-		writeRegistryMissing(c, h.authService)
+		writeRegistryResourceLookupError(c, h.authService, err)
 		return
 	}
 	if !authorizeRegistryRead(c, h.authService, h.orgRepo, h.orgResolver, module.OrganizationID, false) {
@@ -247,17 +266,17 @@ func (h *RegistryModuleHandler) DownloadModule(c *gin.Context) {
 
 	// If version is empty, get latest version
 	if version == "" {
-		latestVersion, err := h.moduleService.GetLatestVersion(namespace, name, provider)
+		latestVersion, err := h.moduleService.GetLatestVersion(c.Request.Context(), module.ID)
 		if err != nil {
-			jsonapi.WriteRegistryError(c, http.StatusNotFound, "Module or version not found")
+			jsonapi.WriteRegistryLookupError(c, err, "Module or version not found")
 			return
 		}
 		version = latestVersion.Version
 	}
 
-	published, err := h.moduleService.GetModuleVersion(namespace, name, provider, version)
+	published, err := h.moduleService.GetModuleVersion(c.Request.Context(), module.ID, version)
 	if err != nil {
-		jsonapi.WriteRegistryError(c, http.StatusNotFound, "Module version not available for download")
+		jsonapi.WriteRegistryLookupError(c, err, "Module version not available for download")
 		return
 	}
 
@@ -267,10 +286,7 @@ func (h *RegistryModuleHandler) DownloadModule(c *gin.Context) {
 	ipAddress := c.ClientIP()
 	userAgent := c.GetHeader("User-Agent")
 	go func() {
-		moduleVersion, err := h.moduleService.GetModuleVersion(namespace, name, provider, version)
-		if err == nil {
-			_ = h.moduleService.TrackDownload(moduleVersion.ID, ipAddress, userAgent)
-		}
+		_ = h.moduleService.TrackDownload(published.ID, ipAddress, userAgent)
 	}()
 
 	// The registry protocol answers 204 with the package location in X-Terraform-Get. The location
@@ -293,7 +309,12 @@ func (h *RegistryModuleHandler) DownloadModule(c *gin.Context) {
 // again at the same address is another publication, which a token issued for the first does not
 // open. Its prefix keeps a provider version's token from ever opening a module.
 func moduleArchiveScope(namespace, name, provider, version string, publication uuid.UUID) string {
-	return fmt.Sprintf("module/%s/%s/%s/%s/%s", namespace, name, provider, version, publication)
+	return moduleArchiveAddress(namespace, name, provider, version) + "/" + publication.String()
+}
+
+// moduleArchiveAddress is the part of moduleArchiveScope that every publication of the version shares.
+func moduleArchiveAddress(namespace, name, provider, version string) string {
+	return fmt.Sprintf("module/%s/%s/%s/%s", namespace, name, provider, version)
 }
 
 // DownloadModuleArchive streams a module version's tarball:
@@ -301,28 +322,41 @@ func moduleArchiveScope(namespace, name, provider, version string, publication u
 // DownloadModule opens it, as does the read access DownloadModule checks.
 func (h *RegistryModuleHandler) DownloadModuleArchive(c *gin.Context) {
 	namespace, name, provider, version := c.Param("namespace"), c.Param("name"), c.Param("provider"), c.Param("version")
-	module, err := h.moduleService.GetModule(namespace, name, provider)
+	signed := artifactTokenNames(c.Query("token"), moduleArchiveAddress(namespace, name, provider, version))
+	module, err := h.moduleService.ResolveModule(c.Request.Context(), namespace, name, provider)
 	if err != nil {
-		writeRegistryMissing(c, h.authService)
+		writeRegistryResourceLookupError(c, h.authService, err)
 		return
 	}
 	// The row that authorizes the fetch is the row whose archive is then opened: a token opens the
 	// publication it was issued for, and nothing once that publication is gone.
-	published, err := h.moduleService.GetModuleVersion(namespace, name, provider, version)
+	published, err := h.moduleService.GetModuleVersion(c.Request.Context(), module.ID, version)
 	if err != nil {
 		published = nil
+		if signed && !jsonapi.LookupNamesNoRecord(err) {
+			jsonapi.WriteRegistryLookupError(c, err, "Module version not available for download")
+			return
+		}
 	}
 	if (published == nil || !verifyArtifactToken(c.Query("token"), moduleArchiveScope(namespace, name, provider, version, published.ID))) &&
 		!authorizeRegistryRead(c, h.authService, h.orgRepo, h.orgResolver, module.OrganizationID, false) {
 		return
 	}
-	if published == nil {
+	if err != nil {
+		jsonapi.WriteRegistryLookupError(c, err, "Module version not available for download")
+		return
+	}
+	if published.TarballPath == "" {
 		jsonapi.WriteRegistryError(c, http.StatusNotFound, "Module version not available for download")
 		return
 	}
 	archive, err := h.moduleService.OpenArchiveOf(c.Request.Context(), published)
+	if errors.Is(err, registry.ErrModuleVersionNotAvailable) {
+		jsonapi.WriteRegistryError(c, http.StatusNotFound, registry.ErrModuleVersionNotAvailable.Error())
+		return
+	}
 	if err != nil {
-		jsonapi.WriteRegistryError(c, http.StatusNotFound, "Module version not available for download")
+		jsonapi.WriteRegistryLookupError(c, err, "Module version not available for download")
 		return
 	}
 	defer func() {
@@ -342,18 +376,18 @@ func (h *RegistryModuleHandler) GetModuleDownloadsSummary(c *gin.Context) {
 	name := c.Param("name")
 	provider := c.Param("provider")
 
-	module, err := h.moduleService.GetModule(namespace, name, provider)
+	module, err := h.moduleService.ResolveModule(c.Request.Context(), namespace, name, provider)
 	if err != nil {
-		writeRegistryMissing(c, h.authService)
+		writeRegistryResourceLookupError(c, h.authService, err)
 		return
 	}
 	if !authorizeRegistryRead(c, h.authService, h.orgRepo, h.orgResolver, module.OrganizationID, false) {
 		return
 	}
 
-	latestVersion, err := h.moduleService.GetLatestVersion(namespace, name, provider)
+	latestVersion, err := h.moduleService.GetLatestVersion(c.Request.Context(), module.ID)
 	if err != nil {
-		jsonapi.WriteRegistryError(c, http.StatusNotFound, "No versions found for this module")
+		jsonapi.WriteRegistryLookupError(c, err, "No versions found for this module")
 		return
 	}
 

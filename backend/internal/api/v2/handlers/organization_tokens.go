@@ -81,7 +81,7 @@ func (h *OrganizationTokenHandlerV2) resolveOrgOwner(c *gin.Context) (*models.Or
 
 	org, err := h.orgRepo.GetByName(c.Param("name"))
 	if err != nil {
-		jsonAPIError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return nil, false
 	}
 

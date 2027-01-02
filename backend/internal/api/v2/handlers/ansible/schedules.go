@@ -250,7 +250,7 @@ func (h *ScheduleHandler) Create(c *gin.Context) {
 	orgName := c.Param("name")
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 	orgID := org.ID
@@ -538,7 +538,7 @@ func (h *ScheduleHandler) Get(c *gin.Context) {
 
 	schedule, err := h.schedulerService.GetSchedule(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Schedule not found")
+		jsonapi.WriteLookupError(c, err, "Schedule not found")
 		return
 	}
 
@@ -572,7 +572,7 @@ func (h *ScheduleHandler) Update(c *gin.Context) {
 	// RBAC: fetch schedule and check org-level write permission
 	existingSchedule, err := h.schedulerService.GetSchedule(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Schedule not found")
+		jsonapi.WriteLookupError(c, err, "Schedule not found")
 		return
 	}
 	user, err := h.authService.GetUserFromContext(c)
@@ -611,6 +611,10 @@ func (h *ScheduleHandler) Update(c *gin.Context) {
 	}
 	attrs := req.Data.Attributes
 
+	if attrs.Name != nil && strings.TrimSpace(*attrs.Name) == "" {
+		jsonapi.WriteAttributeError(c, "Unprocessable Entity", "name", "name is required")
+		return
+	}
 	if utf8.RuneCountInString(derefString(attrs.Name)) > 255 {
 		jsonapi.WriteAttributeError(c, "Unprocessable Entity", "name", "name must be at most 255 characters")
 		return
@@ -660,7 +664,7 @@ func (h *ScheduleHandler) Delete(c *gin.Context) {
 	// RBAC: fetch schedule and check org-level write permission
 	schedule, err := h.schedulerService.GetSchedule(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Schedule not found")
+		jsonapi.WriteLookupError(c, err, "Schedule not found")
 		return
 	}
 	user, err := h.authService.GetUserFromContext(c)
@@ -697,7 +701,7 @@ func (h *ScheduleHandler) Enable(c *gin.Context) {
 	// RBAC: fetch schedule and check org-level write permission
 	schedule, err := h.schedulerService.GetSchedule(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Schedule not found")
+		jsonapi.WriteLookupError(c, err, "Schedule not found")
 		return
 	}
 	user, err := h.authService.GetUserFromContext(c)
@@ -743,7 +747,7 @@ func (h *ScheduleHandler) Disable(c *gin.Context) {
 	// RBAC: fetch schedule and check org-level write permission
 	schedule, err := h.schedulerService.GetSchedule(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Schedule not found")
+		jsonapi.WriteLookupError(c, err, "Schedule not found")
 		return
 	}
 	user, err := h.authService.GetUserFromContext(c)
@@ -776,7 +780,7 @@ func (h *ScheduleHandler) ListByOrganization(c *gin.Context) {
 	orgName := c.Param("name")
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 	orgID := org.ID
@@ -805,7 +809,7 @@ func (h *ScheduleHandler) ListByOrganization(c *gin.Context) {
 	// filter[job-template-id] narrows the list to one template's schedules, so the template page
 	// reads them from every page. The name stays literal at the c.Query call, where the golden
 	// harness records what a handler reads for the API reference.
-	templateID, ok := optionalUUIDFilter(c, "filter[job-template-id]", c.Query("filter[job-template-id]"))
+	templateID, ok := jsonapi.OptionalUUIDFilter(c, "filter[job-template-id]", c.Query("filter[job-template-id]"))
 	if !ok {
 		return
 	}
@@ -816,7 +820,7 @@ func (h *ScheduleHandler) ListByOrganization(c *gin.Context) {
 	// filter[inventory-source-id] narrows the list to one source's schedules (the Schedules spec);
 	// the name stays literal at the c.Query call for the golden harness's parameter record.
 	filter := repository.ScheduleListFilter{JobTemplateID: templateID}
-	if filter.InventorySourceID, ok = optionalUUIDFilter(c, "filter[inventory-source-id]", c.Query("filter[inventory-source-id]")); !ok {
+	if filter.InventorySourceID, ok = jsonapi.OptionalUUIDFilter(c, "filter[inventory-source-id]", c.Query("filter[inventory-source-id]")); !ok {
 		return
 	}
 	schedules, total, err := h.schedulerService.ListSchedulesFiltered(orgID, filter, perPage, offset)
@@ -851,7 +855,7 @@ func (h *ScheduleHandler) RunNow(c *gin.Context) {
 	// RBAC: fetch schedule and check org-level write permission
 	schedule, err := h.schedulerService.GetSchedule(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Schedule not found")
+		jsonapi.WriteLookupError(c, err, "Schedule not found")
 		return
 	}
 	user, err := h.authService.GetUserFromContext(c)

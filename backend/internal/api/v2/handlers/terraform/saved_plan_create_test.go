@@ -121,6 +121,26 @@ func TestSavedPlanCreate(t *testing.T) {
 	}
 }
 
+// A run of a failed configuration version could never start.
+func TestRunCreate_RefusesAFailedConfigurationVersion(t *testing.T) {
+	f := setupRunCreateScope(t)
+	client := f.client(t)
+	failed := models.ConfigurationVersion{WorkspaceID: f.workspace, Status: models.ConfigurationVersionStatusErrored}
+	if err := f.db.Create(&failed).Error; err != nil {
+		t.Fatal(err)
+	}
+	_, err := client.Runs.Create(t.Context(), tfe.RunCreateOptions{
+		Workspace: &tfe.Workspace{ID: f.workspace}, ConfigurationVersion: &tfe.ConfigurationVersion{ID: failed.ID},
+	})
+	if err == nil || !strings.Contains(err.Error(), "configuration version failed") {
+		t.Errorf("creating a run of a failed version = %v, want a refusal", err)
+	}
+	var count int64
+	if err := f.db.Model(&models.Run{}).Where("configuration_version_id = ?", failed.ID).Count(&count).Error; err != nil || count != 0 {
+		t.Errorf("runs of the failed version = %d, %v, want none", count, err)
+	}
+}
+
 func TestSavedPlanCreateRefusals(t *testing.T) {
 	f := setupRunCreateScope(t)
 	version := func(columns models.ConfigurationVersion) string {

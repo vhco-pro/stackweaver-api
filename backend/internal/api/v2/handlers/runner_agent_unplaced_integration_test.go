@@ -79,15 +79,15 @@ func TestUnplacedJobReturnsToItsPool(t *testing.T) {
 				t.Fatal("the settled attempt reported a second time")
 			}
 			// The last attempt fails the job. Its number is set rather than reached.
-			if err := f.db.Table(table).Where("id::text = ?", id).Update("attempt", maxUnplacedAttempts-1).Error; err != nil {
+			if err := f.db.Table(table).Where("id::text = ?", id).Update("attempt", models.MaxWorkItemAttempts-1).Error; err != nil {
 				t.Fatal(err)
 			}
 			start := f.expected(cfg)
-			start.Attempt = maxUnplacedAttempts
+			start.Attempt = models.MaxWorkItemAttempts
 			if rec := f.do(t, f.token, http.MethodPost, "/jobs/"+id+"/start", start); rec.Code != http.StatusOK {
 				t.Fatalf("starting the next attempt = HTTP %d: %s", rec.Code, rec.Body)
 			}
-			rec = f.do(t, f.token, http.MethodPost, "/jobs/"+id+"/token", runnercontract.JobTokenRequest{Attempt: maxUnplacedAttempts, Phase: cfg.phase, RunType: cfg.runType})
+			rec = f.do(t, f.token, http.MethodPost, "/jobs/"+id+"/token", runnercontract.JobTokenRequest{Attempt: models.MaxWorkItemAttempts, Phase: cfg.phase, RunType: cfg.runType})
 			var last runnercontract.JobToken
 			if err := json.Unmarshal(rec.Body.Bytes(), &last); err != nil || last.Token == "" {
 				t.Fatalf("token of the last attempt = HTTP %d (%v)", rec.Code, err)
@@ -123,7 +123,7 @@ func TestUnplacedJobReturnsToItsPool(t *testing.T) {
 			}
 			for _, placed := range []bool{false, true} {
 				recovered := f.do(t, f.token, http.MethodPost, "/jobs/"+id+"/token", runnercontract.JobTokenRequest{
-					Attempt: maxUnplacedAttempts, Phase: cfg.phase, RunType: cfg.runType, Placed: placed,
+					Attempt: models.MaxWorkItemAttempts, Phase: cfg.phase, RunType: cfg.runType, Placed: placed,
 				})
 				var response struct {
 					ImagePull *models.ImagePull `json:"image_pull"`
@@ -135,7 +135,7 @@ func TestUnplacedJobReturnsToItsPool(t *testing.T) {
 					t.Errorf("token with placed=%t returned pull reason %+v, want %+v only on reattachment", placed, response.ImagePull, pull)
 				}
 			}
-			report.Attempt = maxUnplacedAttempts
+			report.Attempt = models.MaxWorkItemAttempts
 			if rec := f.do(t, f.token, http.MethodPost, "/jobs/"+id+"/complete", report); rec.Code != http.StatusConflict {
 				t.Fatalf("a last attempt reported unplaced = HTTP %d, want 409", rec.Code)
 			}

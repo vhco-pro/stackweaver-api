@@ -56,7 +56,7 @@ func mayReadInventorySyncs(c *gin.Context, rbacService *rbac.Service, userID uui
 func (h *InventorySyncHandler) authorizeInventoryRead(c *gin.Context, inventoryID uuid.UUID, missing string) bool {
 	inventory, err := h.inventoryRepo.GetByID(inventoryID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Inventory not found")
+		jsonapi.WriteLookupError(c, err, "Inventory not found")
 		return false
 	}
 	user, err := h.authService.GetUserFromContext(c)
@@ -152,7 +152,7 @@ func (h *InventorySyncHandler) Get(c *gin.Context) {
 
 	sync, err := h.syncRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Inventory sync not found")
+		jsonapi.WriteLookupError(c, err, "Inventory sync not found")
 		return
 	}
 	if !h.authorizeInventoryRead(c, sync.InventoryID, "Inventory sync not found") {

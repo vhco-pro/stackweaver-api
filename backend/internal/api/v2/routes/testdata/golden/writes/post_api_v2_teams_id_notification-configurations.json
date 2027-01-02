@@ -49,6 +49,7 @@
                 },
                 "token": {
                   "type": "string",
+                  "description": "Write-only. On PATCH, omit it to keep the stored token and send an empty string to remove it.",
                   "nullable": true
                 },
                 "triggers": {

@@ -24,6 +24,7 @@ import (
 	"github.com/michielvha/stackweaver/core/models"
 	"github.com/michielvha/stackweaver/core/repository"
 	"github.com/michielvha/stackweaver/core/runnercontract"
+	"gorm.io/gorm"
 )
 
 // deregister is the launcher's own deregistration on its way out, after its drain stopped its jobs.
@@ -153,6 +154,112 @@ func TestDeregister_WorkThatNeverReportsIsSettledOnceTheGraceEnds(t *testing.T) 
 	}
 	if out := f.settle(t); !slices.Contains(lostRunIDs(out.FailedRuns), run.ID) {
 		t.Error("the apply of a launcher whose grace has ended was not settled")
+	}
+}
+
+func TestLostLauncher_EndsAnsibleJobHistory(t *testing.T) {
+	f := setupWaitingRun(t)
+	f.publish(t, "s1")
+	job := f.launch(t)
+	f.claimJob(t, job.ID)
+
+	executions := repository.NewRunnerJobExecutionRepository(f.db)
+	runnerID := f.runnerA1.ID
+	history, err := executions.ListByRunner(runnerID, 10)
+	if err != nil || len(history) != 1 || history[0].JobID != job.ID || history[0].Status != models.JobExecutionStatusRunning {
+		t.Fatalf("history after claim = %+v, error %v, want the running job", history, err)
+	}
+	if err := f.db.Model(&models.Runner{}).Where("id = ?", runnerID).Update("status", models.RunnerStatusOffline).Error; err != nil {
+		t.Fatal(err)
+	}
+	out, err := repository.NewRunnerRepository(f.db).ApplyLostLauncherOutcomeFor([]uuid.UUID{runnerID})
+	if err != nil || !slices.Contains(out.FailedJobs, job.ID) {
+		t.Fatalf("settling the lost job: %+v, error %v", out, err)
+	}
+	if job := f.job(t, job.ID); job.Status != models.AnsibleJobStatusError || job.ErrorMessage != repository.LostDuringJob {
+		t.Fatalf("the lost job is %s with error %q", job.Status, job.ErrorMessage)
+	}
+
+	history, err = executions.ListByRunner(runnerID, 10)
+	if err != nil || len(history) != 1 {
+		t.Fatalf("history after settlement = %+v, error %v, want one entry", history, err)
+	}
+	if got := history[0]; got.Status != models.JobExecutionStatusFailed || got.FinishedAt == nil || got.ErrorMessage != repository.LostDuringJob {
+		t.Errorf("history after settlement = %s with error %q, finished at %v, want failed with the launcher loss reason", got.Status, got.ErrorMessage, got.FinishedAt)
+	}
+}
+
+func TestLostLauncher_EndsCanceledAnsibleJobHistoryAfterTheStopWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		delete bool
+	}{{"cancel", false}, {"delete the inventory", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setupWaitingRun(t)
+			f.publish(t, "s1")
+			job := f.launch(t)
+			f.claimJob(t, job.ID)
+
+			old := time.Now().Add(-repository.AnsibleStopConfirmBound - time.Second)
+			ageRow := f.db.Model(&models.AnsibleJob{}).Where("id = ?", job.ID)
+			ageColumn := "finished_at"
+			if tc.delete {
+				ageRow = f.db.Model(&models.RunnerJobExecution{}).Where("job_id = ?", job.ID)
+				ageColumn = "updated_at"
+				// The job had already been running for longer than the stop window when deleted.
+				if err := ageRow.Session(&gorm.Session{}).UpdateColumn(ageColumn, old).Error; err != nil {
+					t.Fatal(err)
+				}
+				if err := repository.NewAnsibleInventoryRepository(f.db).ForceDelete(f.inventory); err != nil {
+					t.Fatal(err)
+				}
+			} else if _, err := f.jobs.CancelJob(job.ID); err != nil {
+				t.Fatal(err)
+			}
+
+			runners := repository.NewRunnerRepository(f.db)
+			runnerID := f.runnerA1.ID
+			if err := f.db.Model(&models.Runner{}).Where("id = ?", runnerID).Update("status", models.RunnerStatusOffline).Error; err != nil {
+				t.Fatal(err)
+			}
+			jobIDs := []uuid.UUID{job.ID}
+			settle := func(wantStopping bool) {
+				t.Helper()
+				if _, err := runners.ApplyLostLauncherOutcomeFor([]uuid.UUID{runnerID}); err != nil {
+					t.Fatal(err)
+				}
+				stopping, err := repository.NewAnsibleJobRepository(f.db).StillStopping(jobIDs)
+				if err != nil || stopping != wantStopping {
+					t.Errorf("StillStopping = %t, error %v, want %t", stopping, err, wantStopping)
+				}
+			}
+			// A stale launcher leaves a recent cancellation or deletion time to report its stop.
+			settle(true)
+			if err := ageRow.UpdateColumn(ageColumn, old).Error; err != nil {
+				t.Fatal(err)
+			}
+
+			// A launcher that returns can still report, and deregistration leaves its own grace.
+			if err := runners.UpdateHeartbeat(runnerID, models.RunnerStatusOnline, 0); err != nil {
+				t.Fatal(err)
+			}
+			settle(true)
+			if err := runners.Deregister(runnerID); err != nil {
+				t.Fatal(err)
+			}
+			settle(true)
+			if err := f.db.Model(&models.Runner{}).Where("id = ?", runnerID).Update("settle_after", old).Error; err != nil {
+				t.Fatal(err)
+			}
+			settle(false)
+			history, err := repository.NewRunnerJobExecutionRepository(f.db).ListByRunner(runnerID, 10)
+			if err != nil || len(history) != 1 || history[0].JobID != job.ID {
+				t.Fatalf("history after settlement = %+v, error %v, want the claimed job", history, err)
+			}
+			if got := history[0]; got.Status != models.JobExecutionStatusCanceled || got.FinishedAt == nil {
+				t.Errorf("history after settlement = %s, finished at %v, want canceled with an end time", got.Status, got.FinishedAt)
+			}
+		})
 	}
 }
 

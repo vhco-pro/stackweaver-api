@@ -137,12 +137,18 @@ def uses(kind, name):
 
 
 def keys_of(kind, name):
-    """Where the inventory file being read uses name, such as compose.address: every place."""
+    """Where the inventory file being read uses name, such as compose.address: every place. A value with
+    several places in the file through YAML aliases counts once, at the first."""
     import yaml
 
     pattern = re.compile(uses(kind, name))
+    seen = set()
 
     def walk(value, path):
+        if isinstance(value, (dict, list)):
+            if id(value) in seen:
+                return
+            seen.add(id(value))
         if isinstance(value, str):
             if path and pattern.search(value):
                 yield path
@@ -155,7 +161,8 @@ def keys_of(kind, name):
 
     try:
         with open(source, encoding="utf-8") as f:
-            return [".".join(path) for path in walk(yaml.safe_load(f), [])]
+            document = yaml.safe_load(f)  # kept, so that no other value gets the id of one in seen
+        return [".".join(path) for path in walk(document, [])]
     except Exception:
         return []
 

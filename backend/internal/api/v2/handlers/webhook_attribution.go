@@ -114,15 +114,17 @@ const tooManyDeliveries = "too many earlier deliveries are still being processed
 // admitPush takes room for a push delivery, which updated the branch of each change, as admit does.
 func (h *VCSAppInstallationHandlerV2) admitPush(c *gin.Context, d *vcsdispatch.Dispatcher, changes []vcsdispatch.PushChange) (release func(), admitted bool) {
 	var workspaces []models.Workspace
+	var ansible []uuid.UUID
 	for i := range changes {
 		matched, err := d.PushedWorkspaces(c.Request.Context(), changes[i])
 		if err != nil {
 			logger.Errorf("Finding the workspaces of %s@%s: %v", changes[i].Repository, changes[i].Branch, err)
 		}
 		workspaces = append(workspaces, matched...)
+		ansible = append(ansible, d.PushedAnsible(c.Request.Context(), changes[i])...)
 	}
 	first := &changes[0]
-	return h.admit(c, d, first.Targets, workspaces, len(first.Payload), vcsdispatch.Event{
+	return h.admit(c, d, first.Targets, workspaces, ansible, len(first.Payload), vcsdispatch.Event{
 		Type: "push", Provider: first.Provider, Repository: first.Repository, Branch: first.Branch, Commit: first.Commit, DefaultBranch: first.DefaultBranch,
 	})
 }
@@ -133,18 +135,19 @@ func (h *VCSAppInstallationHandlerV2) admitPullRequest(c *gin.Context, d *vcsdis
 	if err != nil {
 		logger.Errorf("Finding the workspaces of %s@%s: %v", change.Repository, change.BaseBranch, err)
 	}
-	return h.admit(c, d, change.Targets, workspaces, len(change.Payload), vcsdispatch.Event{
+	return h.admit(c, d, change.Targets, workspaces, nil, len(change.Payload), vcsdispatch.Event{
 		Type: "pull_request", Provider: change.Provider, Repository: change.Repository, Branch: change.BaseBranch, Commit: change.HeadCommit,
 		DefaultBranch: change.DefaultBranch,
 	})
 }
 
-// admit takes room in memory for a delivery whose captures for workspaces may have to wait, until release is
-// called. When the organizations of the workspaces it reaches through targets, or this replica, hold too much
+// admit takes room in memory for a delivery whose captures for workspaces, or whose syncs and launches through
+// the ansible connections, may have to wait, until release is called. When the organizations of what it reaches
+// through targets, or this replica, hold too much
 // already it refuses the whole delivery: it records event, answers 503 and returns admitted false. Nothing
 // else may be stored of the delivery before, so that a poll still finds what it brought.
 func (h *VCSAppInstallationHandlerV2) admit(c *gin.Context, d *vcsdispatch.Dispatcher, targets []vcsdispatch.Target, workspaces []models.Workspace,
-	size int, event vcsdispatch.Event,
+	ansible []uuid.UUID, size int, event vcsdispatch.Event,
 ) (release func(), admitted bool) {
 	orgOf, conns := map[uuid.UUID]string{}, map[uuid.UUID]bool{}
 	for i := range targets {
@@ -152,8 +155,12 @@ func (h *VCSAppInstallationHandlerV2) admit(c *gin.Context, d *vcsdispatch.Dispa
 		orgOf[conn.ID], conns[conn.ID] = conn.OrganizationID.String(), true
 	}
 	var orgs []string
+	reached := ansible
 	for _, ws := range d.KeepWorkspaces(workspaces, conns) {
-		if org := orgOf[*ws.VCSConnectionID]; !slices.Contains(orgs, org) {
+		reached = append(reached, *ws.VCSConnectionID)
+	}
+	for _, conn := range reached {
+		if org := orgOf[conn]; !slices.Contains(orgs, org) {
 			orgs = append(orgs, org)
 		}
 	}

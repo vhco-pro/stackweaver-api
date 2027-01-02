@@ -185,6 +185,24 @@ func TestBrokerServesOnlyTheWorkspacesGrants(t *testing.T) {
 }
 
 // AC-05: a github-app credential mints for exactly the requested repository and never falls back.
+// Git names an Azure DevOps project with its space, and the credential's prefix holds it too.
+func TestBrokerServesAProjectWithASpace(t *testing.T) {
+	b := setupBrokerFixture(t)
+	cred := b.credential(t, b.orgA, models.GitCredentialKindHTTPSToken, "dev.azure.com", "acme/My Project", "tok-space")
+	if err := b.repo.GrantWorkspaces(t.Context(), cred.ID, []string{b.runWS.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if code, a := b.ask(t, "https", "dev.azure.com", "acme/My Project/_git/mod"); code != http.StatusOK || a.Password != "tok-space" {
+		t.Fatalf("a project with a space = %d %+v, want its credential", code, a)
+	}
+	if code, a := b.ask(t, "https", "dev.azure.com", "acme/My Project Two/_git/mod"); code != http.StatusNotFound || a.Password != "" {
+		t.Errorf("the project beside it = %d %+v, want 404", code, a)
+	}
+	if code, a := b.ask(t, "https", "dev.azure.com", "acme/My Project/%2e%2e/Other/_git/mod"); code != http.StatusUnprocessableEntity || a.Password != "" {
+		t.Errorf("the way up = %d %+v, want 422", code, a)
+	}
+}
+
 func TestBrokerMintsOneRepositoryToken(t *testing.T) {
 	b := setupBrokerFixture(t)
 	app := b.credential(t, b.orgA, models.GitCredentialKindGitHubApp, "github.com", "acme", "")

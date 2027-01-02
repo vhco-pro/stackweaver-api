@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -69,6 +70,10 @@ func ncError(c *gin.Context, status int, title, detail string) {
 }
 
 func validateNotificationName(c *gin.Context, name *string) bool {
+	if name != nil && strings.TrimSpace(*name) == "" {
+		jsonapi.WriteAttributeError(c, "Invalid Attribute", "name", "name is required")
+		return false
+	}
 	if name != nil && utf8.RuneCountInString(*name) > 255 {
 		jsonapi.WriteAttributeError(c, "Invalid Attribute", "name", "name must be at most 255 characters")
 		return false
@@ -87,7 +92,7 @@ type notificationConfigurationData struct {
 		Name            *string  `json:"name"`
 		DestinationType *string  `json:"destination-type"`
 		URL             *string  `json:"url"`
-		Token           *string  `json:"token"`
+		Token           *string  `json:"token" doc:"Write-only. On PATCH, omit it to keep the stored token and send an empty string to remove it."`
 		Enabled         *bool    `json:"enabled"`
 		Triggers        []string `json:"triggers"`
 		EmailAddresses  []string `json:"email-addresses"`
@@ -163,18 +168,22 @@ func (h *NotificationConfigurationHandlerV2) authWorkspace(c *gin.Context, works
 		ncError(c, http.StatusUnauthorized, "Unauthorized", "Authentication required")
 		return nil, false
 	}
+	allowed := func(ws *models.Workspace) bool {
+		var ok bool
+		var err error
+		if write {
+			ok, err = h.rbacService.CheckWorkspaceAdminPermission(c.Request.Context(), user.ID, ws.ID, ws.ProjectID)
+		} else {
+			ok, err = h.rbacService.CheckWorkspacePermission(c.Request.Context(), user.ID, ws.ID, rbac.PermissionWorkspaceRead, ws.ProjectID)
+		}
+		return err == nil && ok
+	}
 	ws, err := h.workspaceRepo.GetByID(workspaceID)
 	if err != nil {
-		ncError(c, http.StatusNotFound, "Not Found", notFound)
+		writeWorkspaceLoadError(c, err, h.workspaceRepo, h.rbacService, workspaceID, notFound, allowed)
 		return nil, false
 	}
-	var ok bool
-	if write {
-		ok, err = h.rbacService.CheckWorkspaceAdminPermission(c.Request.Context(), user.ID, ws.ID, ws.ProjectID)
-	} else {
-		ok, err = h.rbacService.CheckWorkspacePermission(c.Request.Context(), user.ID, ws.ID, rbac.PermissionWorkspaceRead, ws.ProjectID)
-	}
-	if err != nil || !ok {
+	if !allowed(ws) {
 		apierror.RefuseInProject(c, h.rbacService, user.ID, ws.ProjectID, "You do not have permission to manage this workspace's notifications", notFound)
 		return nil, false
 	}
@@ -209,8 +218,12 @@ func (h *NotificationConfigurationHandlerV2) applyAttributes(nc *models.Notifica
 	if a.Enabled != nil {
 		nc.Enabled = *a.Enabled
 	}
-	// Token is write-only: encrypt when provided; leave untouched on update when omitted.
-	if a.Token != nil && *a.Token != "" {
+	// The token is write-only. An update that leaves it out keeps the stored one, and an empty one clears it.
+	switch {
+	case a.Token == nil:
+	case *a.Token == "":
+		nc.Token = ""
+	default:
 		if h.cryptoService == nil {
 			return errors.New("token encryption unavailable")
 		}
@@ -284,8 +297,8 @@ func (h *NotificationConfigurationHandlerV2) buildFromRequest(c *gin.Context) (*
 		ncError(c, http.StatusBadRequest, "Bad Request", err.Error())
 		return nil, false
 	}
-	if req.Data.Attributes.Name == nil || *req.Data.Attributes.Name == "" {
-		ncError(c, http.StatusUnprocessableEntity, "Invalid Attribute", "name is required")
+	if req.Data.Attributes.Name == nil {
+		jsonapi.WriteAttributeError(c, "Invalid Attribute", "name", "name is required")
 		return nil, false
 	}
 	if !validateNotificationName(c, req.Data.Attributes.Name) {
@@ -295,7 +308,7 @@ func (h *NotificationConfigurationHandlerV2) buildFromRequest(c *gin.Context) (*
 		ncError(c, http.StatusUnprocessableEntity, "Invalid Attribute", "destination-type is required")
 		return nil, false
 	}
-	if refuseUnusableNotificationURL(c, &req.Data) {
+	if !validateNotificationEvents(c, &req.Data) || refuseUnusableNotificationURL(c, &req.Data) {
 		return nil, false
 	}
 	nc := &models.NotificationConfiguration{}
@@ -303,11 +316,20 @@ func (h *NotificationConfigurationHandlerV2) buildFromRequest(c *gin.Context) (*
 		ncError(c, http.StatusInternalServerError, "Internal Server Error", "Failed to prepare notification configuration")
 		return nil, false
 	}
-	return nc, true
+	return nc, validateNotificationURL(c, nc)
+}
+
+// validateNotificationURL refuses a webhook configuration without a URL, which could never deliver.
+func validateNotificationURL(c *gin.Context, nc *models.NotificationConfiguration) bool {
+	if nc.Destination != models.NotificationDestinationEmail && nc.URL == "" {
+		jsonapi.WriteAttributeError(c, "Invalid Attribute", "url", "url is required for this destination type")
+		return false
+	}
+	return true
 }
 
 // refuseUnusableNotificationURL answers a request whose url no delivery could be sent to. An empty
-// url clears the destination.
+// url is judged with the destination in validateNotificationURL.
 func refuseUnusableNotificationURL(c *gin.Context, data *notificationConfigurationData) bool {
 	u := data.Attributes.URL
 	if u == nil || *u == "" || validTaskURL(*u) {
@@ -319,9 +341,47 @@ func refuseUnusableNotificationURL(c *gin.Context, data *notificationConfigurati
 
 func validateRunEmailRecipients(c *gin.Context, nc *models.NotificationConfiguration) bool {
 	if nc.Destination == models.NotificationDestinationEmail && nc.TeamID == nil {
-		if _, err := notification.RunEmailRecipients(nc.EmailAddresses); err != nil {
+		recipients, err := notification.RunEmailRecipients(nc.EmailAddresses)
+		if err != nil {
 			ncError(c, http.StatusUnprocessableEntity, "Invalid Attribute", err.Error())
 			return false
+		}
+		if nc.Enabled && len(recipients) == 0 {
+			jsonapi.WriteAttributeError(c, "Invalid Attribute", "email-addresses", "set email-addresses to at least one recipient before enabling email notifications")
+			return false
+		}
+	}
+	return true
+}
+
+// unfiredNotificationTriggers are the events of the TFE API that Stackweaver stores and never sends.
+var unfiredNotificationTriggers = []string{
+	"assessment:check_failure", "assessment:drifted", "assessment:failed",
+	"workspace:auto_destroy_reminder", "workspace:auto_destroy_run_results",
+}
+
+// validateNotificationEvents refuses a destination type or trigger that does not exist, which would be
+// stored and never deliver.
+func validateNotificationEvents(c *gin.Context, data *notificationConfigurationData) bool {
+	if destination := data.Attributes.DestinationType; destination != nil {
+		switch models.NotificationDestinationType(*destination) {
+		case models.NotificationDestinationGeneric, models.NotificationDestinationSlack,
+			models.NotificationDestinationMicrosoftTeams, models.NotificationDestinationEmail:
+		default:
+			jsonapi.WriteAttributeError(c, "Invalid Attribute", "destination-type", "destination-type must be generic, slack, microsoft-teams or email")
+			return false
+		}
+	}
+	for _, trigger := range data.Attributes.Triggers {
+		switch trigger {
+		case models.NotificationTriggerCreated, models.NotificationTriggerPlanning, models.NotificationTriggerNeedsAttention,
+			models.NotificationTriggerApplying, models.NotificationTriggerCompleted, models.NotificationTriggerErrored,
+			models.NotificationTriggerChangeRequestCreated:
+		default:
+			if !slices.Contains(unfiredNotificationTriggers, trigger) {
+				jsonapi.WriteAttributeError(c, "Invalid Attribute", "triggers", fmt.Sprintf("%q is not a notification trigger", trigger))
+				return false
+			}
 		}
 	}
 	return true
@@ -402,7 +462,7 @@ func (h *NotificationConfigurationHandlerV2) authProjectByID(c *gin.Context, pro
 	}
 	project, err := h.projectRepo.GetByID(projectID)
 	if err != nil {
-		ncError(c, http.StatusNotFound, "Not Found", notFound)
+		jsonapi.WriteLookupError(c, err, notFound)
 		return nil, false
 	}
 	if write {
@@ -449,7 +509,7 @@ func (h *NotificationConfigurationHandlerV2) authTeamAs(c *gin.Context, teamID u
 	}
 	team, err := h.teamRepo.GetByID(teamID)
 	if err != nil {
-		ncError(c, http.StatusNotFound, "Not Found", notFound)
+		jsonapi.WriteLookupError(c, err, notFound)
 		return nil, false
 	}
 	// A team the caller does not see is answered as a team that does not exist, so its
@@ -490,7 +550,7 @@ func (h *NotificationConfigurationHandlerV2) authTeamAs(c *gin.Context, teamID u
 func (h *NotificationConfigurationHandlerV2) loadForCaller(c *gin.Context, write bool) (*models.NotificationConfiguration, bool) {
 	nc, err := h.repo.GetByID(c.Param("id"))
 	if err != nil {
-		ncError(c, http.StatusNotFound, "Not Found", "Notification configuration not found")
+		jsonapi.WriteLookupError(c, err, "Notification configuration not found")
 		return nil, false
 	}
 	switch {
@@ -575,12 +635,16 @@ func (h *NotificationConfigurationHandlerV2) Update(c *gin.Context) {
 	if !validateNotificationName(c, req.Data.Attributes.Name) {
 		return
 	}
-	if refuseUnusableNotificationURL(c, &req.Data.notificationConfigurationData) {
+	if !validateNotificationEvents(c, &req.Data.notificationConfigurationData) || refuseUnusableNotificationURL(c, &req.Data.notificationConfigurationData) {
 		return
 	}
 	loaded := *nc
 	if err := h.applyAttributes(nc, &req.Data.notificationConfigurationData); err != nil {
 		ncError(c, http.StatusInternalServerError, "Internal Server Error", "Failed to prepare notification configuration")
+		return
+	}
+	// One stored without a URL can still be renamed or disabled.
+	if a := req.Data.Attributes; (a.URL != nil || a.DestinationType != nil || (a.Enabled != nil && *a.Enabled)) && !validateNotificationURL(c, nc) {
 		return
 	}
 	if !validateRunEmailRecipients(c, nc) {

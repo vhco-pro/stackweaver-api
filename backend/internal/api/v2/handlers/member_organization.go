@@ -24,7 +24,7 @@ func memberOrganization(c *gin.Context, orgRepo *repository.OrganizationReposito
 	}
 	org, err := orgRepo.GetByName(c.Param("name"))
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return nil, false
 	}
 	inOrg, err := rbacService.UserInOrg(c.Request.Context(), user.ID, org.ID)

@@ -4,7 +4,9 @@ package terraform
 
 import (
 	"errors"
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/michielvha/stackweaver/core/models"
@@ -126,5 +128,29 @@ func TestExecuteDriftCheck_SkipsALockedWorkspace(t *testing.T) {
 	}
 	if len(runs.created) != 0 {
 		t.Errorf("a locked workspace got %d drift runs, want none", len(runs.created))
+	}
+}
+
+// The daily checks of workspaces without a schedule of their own are spread over the day, and each
+// workspace keeps its time.
+func TestDefaultAssessmentSchedule_SpreadsOverTheDay(t *testing.T) {
+	s := NewDriftDetectionService(nil, nil, nil)
+	from := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	perHour := map[int]int{}
+	for i := range 2400 {
+		id := fmt.Sprintf("ws-%d", i)
+		next, err := s.calculateNextRun(defaultAssessmentSchedule(id), "UTC", from)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if again, _ := s.calculateNextRun(defaultAssessmentSchedule(id), "UTC", next); again.Sub(next) != 24*time.Hour {
+			t.Fatalf("workspace %s is checked at %s and then %s, want a day later", id, next, again)
+		}
+		perHour[next.Hour()]++
+	}
+	for hour := range 24 {
+		if n := perHour[hour]; n < 50 || n > 200 {
+			t.Errorf("%d of 2400 workspaces are checked in hour %d, want about 100", n, hour)
+		}
 	}
 }

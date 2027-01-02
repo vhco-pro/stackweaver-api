@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/michielvha/stackweaver/core/models"
@@ -37,7 +38,12 @@ func awaitOverride(t *testing.T, f *runAuthzFixture, runStatus models.RunStatus)
 
 func overrideStage(t *testing.T, f *runAuthzFixture, stageID string) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/task-stages/"+stageID+"/actions/override", nil)
+	return overrideStageWith(t, f, stageID, "")
+}
+
+func overrideStageWith(t *testing.T, f *runAuthzFixture, stageID, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/task-stages/"+stageID+"/actions/override", strings.NewReader(body))
 	req.Header.Set("X-Test-User", f.owner.ID.String())
 	rec := httptest.NewRecorder()
 	f.router.ServeHTTP(rec, req)
@@ -111,4 +117,20 @@ func TestOverrideTaskStage_AnswersForTheRun(t *testing.T) {
 		}
 		assertRunAndStage(t, f, stage.ID, models.RunStatusCancelled, models.TaskStageStatusCanceled)
 	})
+}
+
+// A body that cannot be read overrides nothing; a request without a comment does.
+func TestOverrideTaskStage_RefusesAnInvalidBody(t *testing.T) {
+	f := setupRunAuthzFixture(t)
+	f.router.POST("/task-stages/:id/actions/override", f.handler.OverrideTaskStage)
+	stage := awaitOverride(t, f, models.RunStatusPostPlanRunning)
+	for _, body := range []string{`{"comment":42}`, `{"comment":"x"`, `{"comment":"x"} junk`, `{"comment":"x"}{}`, `null 1`} {
+		if rec := overrideStageWith(t, f, stage.ID, body); rec.Code != http.StatusBadRequest {
+			t.Errorf("override with %s = HTTP %d, want 400: %s", body, rec.Code, rec.Body)
+		}
+		assertRunAndStage(t, f, stage.ID, models.RunStatusPostPlanRunning, models.TaskStageStatusAwaitingOverride)
+	}
+	if rec := overrideStageWith(t, f, stage.ID, `{}`); rec.Code != http.StatusOK {
+		t.Errorf("override without a comment = HTTP %d, want 200: %s", rec.Code, rec.Body)
+	}
 }

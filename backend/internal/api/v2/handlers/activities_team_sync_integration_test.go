@@ -1,7 +1,6 @@
 // Copyright (c) 2026 VH & Co BV. Licensed under the Business Source License 1.1. See LICENSE for details.
 
-// The removal events of SSO team sync in the activity feed (AC-17): members of the organization who
-// pass its visibility filter see them with their resource fields, each in its own organization;
+// The removal events of SSO team sync in the activity feed (AC-17): the organization's owners see them with their resource fields, each in its own organization;
 // a caller outside the organization, and the removed user once the membership is gone, are refused.
 //
 // Runs in a copy of the package's migrated audit template (audittest.Run in TestMain).
@@ -41,8 +40,8 @@ func TestActivities_ListTheTeamSyncRemovals(t *testing.T) {
 	user := func(name string) *models.User {
 		return &models.User{ID: uuid.New(), ZitadelSubject: name + "-" + sfx, Email: name + "-" + sfx + "@test.local"}
 	}
-	removed, owner, outsider := user("removed"), user("owner"), user("outsider")
-	seed := []any{removed, owner, outsider}
+	removed, owner, member, outsider := user("removed"), user("owner"), user("member"), user("outsider")
+	seed := []any{removed, owner, member, outsider}
 	type tenant struct {
 		org  *models.Organization
 		team *models.Team
@@ -64,6 +63,7 @@ func TestActivities_ListTheTeamSyncRemovals(t *testing.T) {
 		synced := &models.OrganizationMember{ID: uuid.New(), OrganizationID: org.ID, UserID: removed.ID}
 		seed = append(seed,
 			&models.OrganizationMember{ID: uuid.New(), OrganizationID: org.ID, UserID: owner.ID},
+			&models.OrganizationMember{ID: uuid.New(), OrganizationID: org.ID, UserID: member.ID},
 			&models.TeamMember{ID: uuid.New(), TeamID: owners.ID, UserID: owner.ID},
 			synced, &models.OrganizationMemberSource{OrganizationMemberID: synced.ID, Source: models.OrganizationMemberSourceSSO, ProviderID: provider},
 			&models.TeamMember{ID: uuid.New(), TeamID: team.ID, UserID: removed.ID})
@@ -92,8 +92,8 @@ func TestActivities_ListTheTeamSyncRemovals(t *testing.T) {
 	router := gin.New()
 	router.Use(testUserAuth())
 	router.GET("/activities", h.ListActivities)
-	list := func(org *models.Organization, as *models.User) (int, []map[string]any) {
-		req := newTestRequest(http.MethodGet, "/activities?organization_id="+org.ID.String())
+	list := func(query string, as *models.User) (int, []map[string]any) {
+		req := newTestRequest(http.MethodGet, "/activities"+query)
 		req.Header.Set("X-Test-User", as.ID.String())
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
@@ -112,8 +112,13 @@ func TestActivities_ListTheTeamSyncRemovals(t *testing.T) {
 		return rec.Code, events
 	}
 
+	if code, events := list("", owner); code != http.StatusOK || len(events) != 0 {
+		t.Fatalf("the owner's personal feed got %d with %d team sync events, want 200 and 0", code, len(events))
+	}
+
 	for _, tn := range tenants[:2] {
-		code, events := list(tn.org, owner)
+		query := "?organization_id=" + tn.org.ID.String()
+		code, events := list(query, owner)
 		if code != http.StatusOK || len(events) != 2 {
 			t.Fatalf("the owner of %s got %d with %d team sync events, want 200 and 2: %v", tn.org.Name, code, len(events), events)
 		}
@@ -135,6 +140,12 @@ func TestActivities_ListTheTeamSyncRemovals(t *testing.T) {
 			if ev["organization_id"] != tn.org.ID.String() {
 				t.Errorf("%s carries organization %v, want %s", action, ev["organization_id"], tn.org.ID)
 			}
+			if _, ok := ev["user_id"]; ok {
+				t.Errorf("%s carries an actor ID: %v", action, ev["user_id"])
+			}
+			if ev["actor_type"] != "system" {
+				t.Errorf("%s actor type = %v, want system", action, ev["actor_type"])
+			}
 			details, _ := ev["details"].(map[string]any)
 			if details["user_id"] != removed.ID.String() {
 				t.Errorf("%s details %v do not name the removed user", action, details)
@@ -144,10 +155,14 @@ func TestActivities_ListTheTeamSyncRemovals(t *testing.T) {
 			t.Errorf("the feed of %s lacks %v", tn.org.Name, want)
 		}
 
-		if code, _ := list(tn.org, outsider); code != http.StatusForbidden {
+		// Who else reads a removal is TestActivityVisibility's.
+		if code, events := list(query, member); code != http.StatusOK || len(events) != 0 {
+			t.Errorf("a member without a grant got %d with %d team sync events, want 200 and 0", code, len(events))
+		}
+		if code, events := list(query, outsider); code != http.StatusForbidden || len(events) != 0 {
 			t.Errorf("a member of another organization got %d for %s, want 403", code, tn.org.Name)
 		}
-		if code, _ := list(tn.org, removed); code != http.StatusForbidden {
+		if code, _ := list(query, removed); code != http.StatusForbidden {
 			t.Errorf("the removed user got %d for %s, want 403", code, tn.org.Name)
 		}
 	}

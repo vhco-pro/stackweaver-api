@@ -8,6 +8,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +23,7 @@ import (
 	"github.com/michielvha/stackweaver/core/models"
 	"github.com/michielvha/stackweaver/core/repository"
 	"github.com/michielvha/stackweaver/core/storage/storagetest"
+	"gorm.io/gorm"
 )
 
 // TestRegistryProtocolReadAuthz is the AUD-123 assertion: the `/v1` Terraform registry-protocol
@@ -187,6 +189,33 @@ func TestRegistryProtocolReadAuthz(t *testing.T) {
 			}
 		}
 	}
+
+	t.Run("association failure preserves concealed responses", func(t *testing.T) {
+		const hook = "test:registry_versions_unavailable"
+		if err := db.Callback().Query().Before("gorm:query").Register(hook, func(tx *gorm.DB) {
+			if tx.Statement.Table == "module_versions" || tx.Statement.Table == "provider_versions" {
+				_ = tx.AddError(errors.New("version query unavailable"))
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := db.Callback().Query().Remove(hook); err != nil {
+				t.Error(err)
+			}
+		}()
+		for _, pair := range [][2]string{{privPath, missing}, {modPath, fmt.Sprintf("/v1/modules/%s/absent/aws", orgA.Name)}} {
+			for _, caller := range []string{"", outsider.ID.String()} {
+				got, want := do(pair[0], caller), do(pair[1], caller)
+				if got.Code != want.Code || got.Body.String() != want.Body.String() {
+					t.Errorf("%s as %q: existing answers %d %s, absent %d %s", pair[0], caller, got.Code, got.Body, want.Code, want.Body)
+				}
+			}
+			if got := do(pair[0], member.ID.String()); got.Code != http.StatusServiceUnavailable {
+				t.Errorf("%s as member: got %d %s, want 503", pair[0], got.Code, got.Body)
+			}
+		}
+	})
 
 	// List filtering: a namespaced list of org A shows the public provider to everyone but the
 	// private one only to a member.

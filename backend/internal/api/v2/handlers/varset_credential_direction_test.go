@@ -394,7 +394,7 @@ func TestVarsetVariableDirects_OpenTofuVariableThatCannotBeRead(t *testing.T) {
 		t.Error("an unreadable env variable does not count as one that directs")
 	}
 	env := "env"
-	if !h.varsetVariableChanges(&models.VariableSetVariable{Key: "TF_TOKEN", Value: "ciphertext", Category: "terraform", Encrypted: true}, nil, nil, &env) {
+	if !h.varsetVariableChanges(&models.VariableSetVariable{Key: "TF_TOKEN", Value: "ciphertext", Category: "terraform", Encrypted: true}, nil, nil, &env).directs {
 		t.Error("giving an unreadable variable the category a job reads does not count as a change")
 	}
 }

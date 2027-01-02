@@ -3,7 +3,11 @@
 package terraform
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"slices"
 	"time"
@@ -202,7 +206,7 @@ func (h *RunHandlerV2) ListTaskStages(c *gin.Context) {
 func (h *RunHandlerV2) GetTaskStage(c *gin.Context) {
 	ts, err := h.taskStageRepo.GetByID(c.Param("id"))
 	if err != nil {
-		taskError(c, http.StatusNotFound, "Not Found", "Task stage not found")
+		jsonapi.WriteLookupError(c, err, "Task stage not found")
 		return
 	}
 	run, ok := h.authorizeRunAs(c, ts.RunID, "read", "Task stage not found")
@@ -227,7 +231,7 @@ func (h *RunHandlerV2) GetTaskStage(c *gin.Context) {
 func (h *RunHandlerV2) OverrideTaskStage(c *gin.Context) {
 	ts, err := h.taskStageRepo.GetByID(c.Param("id"))
 	if err != nil {
-		taskError(c, http.StatusNotFound, "Not Found", "Task stage not found")
+		jsonapi.WriteLookupError(c, err, "Task stage not found")
 		return
 	}
 	if _, ok := h.authorizeRunAs(c, ts.RunID, "apply", "Task stage not found"); !ok {
@@ -242,7 +246,10 @@ func (h *RunHandlerV2) OverrideTaskStage(c *gin.Context) {
 	var body struct {
 		Comment string `json:"comment"`
 	}
-	_ = c.ShouldBindJSON(&body) // body optional
+	if err := bindOverride(c, &body); err != nil {
+		taskError(c, http.StatusBadRequest, "Bad Request", err.Error())
+		return
+	}
 
 	// The stage passes only together with its run moving on, so a 200 means both happened: a client
 	// that reads the run next finds it continued.
@@ -264,10 +271,34 @@ func (h *RunHandlerV2) OverrideTaskStage(c *gin.Context) {
 	jsonapi.WriteDocument(c, http.StatusOK, formatTaskStage(reloaded, true))
 }
 
+// bindOverride reads the optional body of an override into body. Binding alone reads the first value and
+// ignores what follows it, which would pass a failed gate for a request that was not understood.
+func bindOverride(c *gin.Context, body any) error {
+	data, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, maxOverrideBodyBytes))
+	if err != nil {
+		return fmt.Errorf("reading the override: %w", err)
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil
+	}
+	if !json.Valid(data) {
+		return errors.New("the body must hold one JSON object")
+	}
+	c.Request.Body = io.NopCloser(bytes.NewReader(data))
+	return c.ShouldBindJSON(body)
+}
+
+// maxOverrideBodyBytes bounds the body of an override, which holds one comment.
+const maxOverrideBodyBytes = 1 << 20
+
 // GetTaskResult handles GET /task-results/:id.
 func (h *RunHandlerV2) GetTaskResult(c *gin.Context) {
 	tr, err := h.taskResultRepo.GetByID(c.Param("id"))
-	if err != nil || tr.TaskStage == nil {
+	if err != nil {
+		jsonapi.WriteLookupError(c, err, "Task result not found")
+		return
+	}
+	if tr.TaskStage == nil {
 		taskError(c, http.StatusNotFound, "Not Found", "Task result not found")
 		return
 	}
@@ -285,7 +316,11 @@ func (h *RunHandlerV2) GetTaskResult(c *gin.Context) {
 // ListTaskResultOutcomes handles GET /task-results/:id/outcomes.
 func (h *RunHandlerV2) ListTaskResultOutcomes(c *gin.Context) {
 	tr, err := h.taskResultRepo.GetByID(c.Param("id"))
-	if err != nil || tr.TaskStage == nil {
+	if err != nil {
+		jsonapi.WriteLookupError(c, err, "Task result not found")
+		return
+	}
+	if tr.TaskStage == nil {
 		taskError(c, http.StatusNotFound, "Not Found", "Task result not found")
 		return
 	}
@@ -316,11 +351,15 @@ func (h *RunHandlerV2) ListTaskResultOutcomes(c *gin.Context) {
 func (h *RunHandlerV2) GetTaskResultOutcome(c *gin.Context) {
 	o, err := h.taskResultRepo.GetOutcomeByID(c.Param("id"))
 	if err != nil {
-		taskError(c, http.StatusNotFound, "Not Found", "Outcome not found")
+		jsonapi.WriteLookupError(c, err, "Outcome not found")
 		return
 	}
 	tr, err := h.taskResultRepo.GetByID(o.TaskResultID)
-	if err != nil || tr.TaskStage == nil {
+	if err != nil {
+		jsonapi.WriteLookupError(c, err, "Outcome not found")
+		return
+	}
+	if tr.TaskStage == nil {
 		taskError(c, http.StatusNotFound, "Not Found", "Outcome not found")
 		return
 	}

@@ -89,7 +89,11 @@ func Status(u *models.User) (admin, declared bool) {
 // effective on the next request. A refused request gets 404, as TFE answers a non-administrator,
 // and Require returns false.
 func (s *Service) Require(c *gin.Context) (*models.User, bool) {
-	user, reason := s.Check(c)
+	user, reason, err := s.check(c)
+	if err != nil {
+		jsonapi.WriteLookupErrorNoDetail(c, err, "Not Found")
+		return nil, false
+	}
 	if user == nil {
 		userID, _ := c.Get("user_id")
 		logger.Warnf("platform admin: refused %s %s for user %v: %s", c.Request.Method, c.FullPath(), userID, reason)
@@ -104,34 +108,43 @@ func (s *Service) Require(c *gin.Context) (*models.User, bool) {
 // gates one field of a request and answers the refusal itself. It returns the administrator, or
 // nil and the reason the caller is not one.
 func (s *Service) Check(c *gin.Context) (*models.User, string) {
+	user, reason, _ := s.check(c)
+	return user, reason
+}
+
+func (s *Service) check(c *gin.Context) (*models.User, string, error) {
 	switch method := c.GetString("auth_method"); method {
 	case "session":
 	case "api_key":
 		// Only a user token that carries platform:admin; an organization-bound key is refused
 		// by its kind before its scopes or its owner are looked at.
 		if kind := c.GetString("token_kind"); kind != models.APIKeyKindUser {
-			return nil, fmt.Sprintf("a %q token cannot act as a platform administrator", kind)
+			return nil, fmt.Sprintf("a %q token cannot act as a platform administrator", kind), nil
 		}
 		raw, _ := c.Get("api_key_scopes")
 		scopes, _ := raw.([]string)
 		checker, err := apikey.NewScopeChecker(scopes)
 		if err != nil || !checker.HasPlatformAdmin() {
-			return nil, "the token does not carry the platform:admin scope"
+			return nil, "the token does not carry the platform:admin scope", nil
 		}
 	default:
-		return nil, fmt.Sprintf("identity %q cannot act as a platform administrator", method)
+		return nil, fmt.Sprintf("identity %q cannot act as a platform administrator", method), nil
 	}
 	if s.callers == nil {
-		return nil, "no caller resolver"
+		return nil, "no caller resolver", nil
+	}
+	value, _ := c.Get("user_id")
+	if _, ok := value.(uuid.UUID); !ok {
+		return nil, "caller not found", nil
 	}
 	user, err := s.callers.GetUserFromContext(c)
 	if err != nil || user == nil {
-		return nil, "caller not found"
+		return nil, "caller not found", err
 	}
 	if admin, _ := Status(user); !admin {
-		return nil, "not a platform administrator"
+		return nil, "not a platform administrator", nil
 	}
-	return user, ""
+	return user, "", nil
 }
 
 // IsPlatformAdmin reports whether the user is a platform administrator, for callers that shape a

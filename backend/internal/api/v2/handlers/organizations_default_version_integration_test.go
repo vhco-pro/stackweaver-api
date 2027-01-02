@@ -213,6 +213,23 @@ func TestOrganizationDefaultVersion_PatchNullClears(t *testing.T) {
 	}
 }
 
+// Workspaces use the organization's version as it stands, so only an exact one is stored.
+func TestOrganizationDefaultVersion_RefusesWhatNoRunCanUse(t *testing.T) {
+	f := setupOrgVersionFixture(t)
+	name := "orgver-refused-" + f.sfx
+	f.createOrg(t, name)
+	for _, version := range []string{"latest", "~> 1.11"} {
+		code, body := storedAsSentCall(t, f.router, http.MethodPatch, "/api/v2/organizations/"+name, f.creator.ID,
+			storedAsSentDocument(t, "organizations", map[string]any{"default-terraform-version": version}))
+		if code != http.StatusUnprocessableEntity {
+			t.Errorf("PATCH with %q = %d, want 422 (%s)", version, code, body)
+		}
+	}
+	if got := f.orgDefault(t, name); got != "" {
+		t.Errorf("the stored version is %q, want none", got)
+	}
+}
+
 // A new organization stores no default version, so a workspace in it that sets none runs the
 // installation default; an organization and a workspace that stored versions keep them (AC8).
 func TestOrganizationDefaultVersion_NewOrganizationInheritsTheInstallation(t *testing.T) {

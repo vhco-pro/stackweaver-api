@@ -157,7 +157,7 @@ func (h *KeptStateHandler) List(c *gin.Context) {
 	}
 	workspace, err := h.workspaceRepo.GetByID(c.Param("id"))
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 	// Decided before anything about kept states is read, so the refusal is the same with and without.

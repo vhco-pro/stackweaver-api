@@ -486,7 +486,7 @@ func TestProviderLockEngineCases(t *testing.T) {
 					}
 				}
 				cfg := filepath.Join(t.TempDir(), "config.tfrc")
-				if err := os.WriteFile(cfg, []byte(providerInstallation("", dir, []string{lockTestSource})), 0o600); err != nil {
+				if err := os.WriteFile(cfg, []byte(providerInstallation("", dir, []string{lockTestSource}, nil)), 0o600); err != nil {
 					t.Fatal(err)
 				}
 				t.Setenv("TF_CLI_CONFIG_FILE", cfg)

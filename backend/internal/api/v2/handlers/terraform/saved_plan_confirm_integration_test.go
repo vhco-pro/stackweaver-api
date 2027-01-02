@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -132,24 +133,40 @@ func TestSavedPlanConfirm(t *testing.T) {
 	}
 }
 
-// The confirmation ends a saved plan whose deadline passed, before any sweep saw it, and it does so even
-// while another run is started.
+// Confirmation discards an expired plan before the sweep, even with a competing run or workspace lock.
 func TestSavedPlanConfirmAfterItsDeadline(t *testing.T) {
-	f := setupRunCreateScope(t)
-	planned, expired := time.Now().Add(-3*time.Hour), time.Now().Add(-time.Hour)
-	saved := f.seedRun(t, models.Run{
-		SavePlan: true, Status: models.RunStatusPlannedAndSaved, PlanCompletedAt: &planned, PlanExpiresAt: &expired,
-	})
-	f.seedRun(t, models.Run{Status: models.RunStatusPlanned})
-	if rec := f.confirm(t, saved.ID, f.ownerID); rec.Code != http.StatusConflict {
-		t.Fatalf("confirming an expired saved plan = %d %s, want 409", rec.Code, rec.Body.String())
-	}
-	var run models.Run
-	if err := f.db.Take(&run, "id = ?", saved.ID).Error; err != nil {
-		t.Fatal(err)
-	}
-	if run.Status != models.RunStatusDiscarded || run.StatusDetail != "Discarded: the plan was not confirmed within 2 hours." || run.SavedPlanConfirmedAt != nil {
-		t.Errorf("expired saved plan = %s, %q, confirmed at %v", run.Status, run.StatusDetail, run.SavedPlanConfirmedAt)
+	for _, tc := range []struct {
+		name   string
+		locked bool
+	}{
+		{name: "competing run"},
+		{name: "locked workspace", locked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setupRunCreateScope(t)
+			now := time.Now()
+			planned, expired := now.Add(-3*time.Hour), now.Add(-time.Hour)
+			saved := f.seedRun(t, models.Run{
+				SavePlan: true, Status: models.RunStatusPlannedAndSaved, PlanCompletedAt: &planned, PlanExpiresAt: &expired,
+			})
+			if tc.locked {
+				workspaces := repository.NewWorkspaceRepository(f.db)
+				if ok, err := workspaces.Lock(f.workspace, repository.LockHolder{UserID: f.ownerID}, "", now); err != nil || !ok {
+					t.Fatalf("locking the workspace: %t, %v", ok, err)
+				}
+			} else {
+				f.seedRun(t, models.Run{Status: models.RunStatusPlanned})
+			}
+			const detail = "Discarded: the plan was not confirmed within 2 hours."
+			if rec := f.confirm(t, saved.ID, f.ownerID); rec.Code != http.StatusConflict ||
+				!strings.Contains(rec.Body.String(), `"detail":"`+detail+`"`) {
+				t.Errorf("confirming an expired saved plan = %d %s, want 409 with %q", rec.Code, rec.Body.String(), detail)
+			}
+			run := f.savedRun(t, saved.ID)
+			if run.Status != models.RunStatusDiscarded || run.StatusDetail != detail || run.SavedPlanConfirmedAt != nil {
+				t.Errorf("expired saved plan = %s, %q, confirmed at %v", run.Status, run.StatusDetail, run.SavedPlanConfirmedAt)
+			}
+		})
 	}
 }
 

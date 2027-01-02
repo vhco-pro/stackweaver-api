@@ -20,7 +20,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -39,6 +42,7 @@ import (
 	"github.com/michielvha/stackweaver/core/services/ansible"
 	"github.com/michielvha/stackweaver/core/services/variable"
 	"github.com/michielvha/stackweaver/core/services/vcs"
+	"github.com/michielvha/stackweaver/core/settings"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
@@ -733,6 +737,60 @@ func TestWorkItemRunner_CanceledInventoryFileSync(t *testing.T) {
 	}
 }
 
+// The platform ended the sync because its limit had passed (#1260, D4). The executor that reports after all
+// is turned away, and its result changes nothing.
+func TestWorkItemRunner_LateReportOfAnEndedItem(t *testing.T) {
+	f := setupWorkItemRunner(t)
+	for name, revoked := range map[string]bool{"its token is revoked": true, "its request was admitted before": false} {
+		t.Run(name, func(t *testing.T) { f.lateReport(t, revoked) })
+	}
+}
+
+func (f *workItemRunnerFixture) lateReport(t *testing.T, revoked bool) {
+	t.Helper()
+	inv, item := f.claimedFileSync(t)
+	if err := f.db.Model(&models.WorkItem{}).Where("id = ?", item.ID).Update("started_at", time.Now().Add(-48*time.Hour)).Error; err != nil {
+		t.Fatal(err)
+	}
+	const reason = "the sync ran past its limit"
+	ended, err := ansible.NewWorkItemRuntime(f.db, nil, nil).EndByRule(t.Context(), item.ID, repository.OverdueWorkItems(settings.SyncTimeoutLimits(os.Getenv), 0), reason, func(tx *gorm.DB) error {
+		if !revoked {
+			return nil
+		}
+		return f.svc.RevokeJobTokensInTransaction(tx, models.JobTypeWorkItem, item.ID)
+	})
+	if err != nil || !ended {
+		t.Fatalf("ending the overdue sync: ended %t, %v", ended, err)
+	}
+	type rows struct {
+		Item      models.WorkItem
+		Inventory models.AnsibleInventory
+		History   models.AnsibleInventorySync
+		Hosts     int64
+	}
+	read := func() (r rows) {
+		t.Helper()
+		r.Item = f.reload(t, item.ID)
+		require.NoError(t, f.db.First(&r.Inventory, "id = ?", inv.ID).Error)
+		require.NoError(t, f.db.First(&r.History, "id = ?", *item.SyncRunID).Error)
+		require.NoError(t, f.db.Model(&models.AnsibleInventoryHost{}).Where("inventory_id = ?", inv.ID).Count(&r.Hosts).Error)
+		return r
+	}
+	before := read()
+	if before.Item.Status != models.WorkItemStatusFailed || before.History.Status != models.InventorySyncStatusFailed {
+		t.Fatalf("the ended item is %q and its history %q, want failed in both", before.Item.Status, before.History.Status)
+	}
+	done := JobCompleteRequest{RunnerID: f.runnerA1.ID.String(), Status: "completed", WorkResult: &runnercontract.WorkResult{
+		Commit: "abc123", Inventory: json.RawMessage(`{"_meta":{"hostvars":{"web1":{}}},"all":{"hosts":["web1"]}}`),
+	}}
+	if rec := runnerDo(t, f.r, "wi", http.MethodPost, "/api/v2/runner/jobs/"+item.ID+"/complete", done); revoked && rec.Code != http.StatusForbidden {
+		t.Errorf("the late report = %d, want 403 (%s)", rec.Code, rec.Body)
+	}
+	if after := read(); !reflect.DeepEqual(after, before) {
+		t.Errorf("the late report changed\n%+v\nto\n%+v", before, after)
+	}
+}
+
 func TestWorkItemRunner_InventoryFileSyncPersistsTheResult(t *testing.T) {
 	f := setupWorkItemRunner(t)
 	inv, claimed := f.claimedFileSync(t)
@@ -763,6 +821,68 @@ func TestWorkItemRunner_InventoryFileSyncPersistsTheResult(t *testing.T) {
 	f.db.First(&history, "id = ?", *claimed.SyncRunID)
 	if history.Status != models.InventorySyncStatusSuccessful || history.TriggeredBy != "webhook" || !strings.Contains(history.Output, "Parsing hosts.yml") || history.HostsDiscovered != 1 {
 		t.Errorf("sync history = %q by %q, %d hosts, output %q", history.Status, history.TriggeredBy, history.HostsDiscovered, history.Output)
+	}
+}
+
+// A push to a repository whose inventory is a directory queues a sync of that directory. What its executor
+// reports is stored, and a sync that it reports as failed keeps the hosts of the one before (#1320, AC-04,
+// AC-07). The executor itself is not run here; its tests are in syncexec.
+func TestWorkItemRunner_InventoryDirectoryAfterAPush(t *testing.T) {
+	f := setupWorkItemRunner(t)
+	h := &VCSAppInstallationHandlerV2{workItems: f.items, inventoryRepo: repository.NewAnsibleInventoryRepository(f.db), vcsConnectionRepo: repository.NewVCSConnectionRepository(f.db)}
+	for _, p := range f.deliveryProviders(t, h) {
+		t.Run(p.name, func(t *testing.T) {
+			repo := "acme/directory-" + uuid.NewString()[:6]
+			inv := f.boundFileSyncInventory(t)
+			t.Cleanup(func() {
+				f.db.Where("inventory_id = ?", inv.ID).Delete(&models.AnsibleInventoryHost{})
+				f.db.Where("inventory_id = ?", inv.ID).Delete(&models.AnsibleInventoryGroup{})
+			})
+			f.onConnection(t, inv, p.conn.ID, repo)
+			if err := f.db.Model(inv).Update("inventory_path", "inventories/production").Error; err != nil {
+				t.Fatal(err)
+			}
+			for i, done := range []JobCompleteRequest{
+				{Status: "completed", WorkResult: &runnercontract.WorkResult{Commit: "abc123", Inventory: json.RawMessage(`{"_meta":{"hostvars":{"web1":{"size":3}}},"all":{"children":["web"]},"web":{"hosts":["web1"]}}`)}},
+				{Status: "failed", ErrorMessage: "The inventory directory inventories/production holds no inventory file", WorkResult: &runnercontract.WorkResult{}},
+			} {
+				if n := p.deliver(repo); n != 1 {
+					t.Fatalf("push %d counted %d inventories, want 1", i, n)
+				}
+				var item models.WorkItem
+				if err := f.db.Order("created_at DESC").First(&item, "inventory_id = ?", inv.ID).Error; err != nil {
+					t.Fatal(err)
+				}
+				f.onPool(t, &item)
+				name := "directory-" + p.name + strconv.Itoa(i)
+				f.claim(t, "a1", item.ID, name)
+				if p.conn.AccessToken != "" { // the artifacts of a GitHub connection need its App
+					rec := runnerDo(t, f.r, name, http.MethodGet, "/api/v2/runner/jobs/"+item.ID+"/artifacts", nil)
+					var art runnercontract.WorkItemArtifacts
+					if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &art) != nil || art.InventoryPath != "inventories/production" {
+						t.Fatalf("artifacts of push %d: %d, path %q", i, rec.Code, art.InventoryPath)
+					}
+				}
+				done.RunnerID = f.runnerA1.ID.String()
+				if rec := runnerDo(t, f.r, name, http.MethodPost, "/api/v2/runner/jobs/"+item.ID+"/complete", done); rec.Code != http.StatusOK {
+					t.Fatalf("complete: %d %s", rec.Code, rec.Body.String())
+				}
+				var hosts []models.AnsibleInventoryHost
+				if err := f.db.Find(&hosts, "inventory_id = ?", inv.ID).Error; err != nil {
+					t.Fatal(err)
+				}
+				if len(hosts) != 1 || hosts[0].Name != "web1" {
+					t.Errorf("after push %d the inventory has the hosts %+v, want web1", i, hosts)
+				}
+			}
+			var stored models.AnsibleInventory
+			if err := f.db.First(&stored, "id = ?", inv.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if stored.LastSyncStatus != "failed" {
+				t.Errorf("the inventory shows %q after the failed sync", stored.LastSyncStatus)
+			}
+		})
 	}
 }
 

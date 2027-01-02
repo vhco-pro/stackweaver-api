@@ -114,7 +114,7 @@ func TestSameNamePublicAndPrivateProvidersKeepTheirOwnContent(t *testing.T) {
 				}
 				api[kind] = fmt.Sprintf("/api/v2/organizations/%s/registry-providers/%s/%s/%s", org.Name, kind, namespace, name)
 
-				binaries[kind] = []byte("the " + kind + " binary")
+				binaries[kind] = providerArchive("the " + kind + " binary")
 				sums[kind] = fmt.Appendf(nil, "%x  %s\n", sha256.Sum256(binaries[kind]), filename)
 				signatures[kind] = sign(sums[kind], false)
 				publish := providerPlatformRequest(t, api[kind]+"/versions/1.0.0/platforms", "amd64", filename, keyID, "5.0", binaries[kind], sums[kind], signatures[kind])

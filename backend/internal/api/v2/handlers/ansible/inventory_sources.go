@@ -31,6 +31,7 @@ type InventorySourceHandler struct {
 	rbacService      *rbac.Service
 	workItems        *ansible.WorkItemService
 	levelRefs        *levelrefs.Checker
+	inventoryQueue
 }
 
 // NewInventorySourceHandler creates a new inventory source handler
@@ -55,7 +56,7 @@ func NewInventorySourceHandler(
 func (h *InventorySourceHandler) authorizeInventoryByID(c *gin.Context, inventoryID uuid.UUID, write bool) bool {
 	inventory, err := h.inventoryService.GetInventory(c.Request.Context(), inventoryID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Inventory not found")
+		jsonapi.WriteLookupError(c, err, "Inventory not found")
 		return false
 	}
 	return authorizeInventoryResource(c, h.authService, h.rbacService, inventory, write, "Inventory not found")
@@ -66,7 +67,7 @@ func (h *InventorySourceHandler) authorizeInventoryByID(c *gin.Context, inventor
 func (h *InventorySourceHandler) mayUseSourceCredentials(c *gin.Context, inventoryID uuid.UUID) (allowed, ok bool) {
 	inventory, err := h.inventoryService.GetInventory(c.Request.Context(), inventoryID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Inventory not found")
+		jsonapi.WriteLookupError(c, err, "Inventory not found")
 		return false, false
 	}
 	user, err := h.authService.GetUserFromContext(c)
@@ -98,7 +99,7 @@ func (h *InventorySourceHandler) levelRefOptions(c *gin.Context, inventoryID uui
 	}
 	inventory, err := h.inventoryService.GetInventory(c.Request.Context(), inventoryID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Inventory not found")
+		jsonapi.WriteLookupError(c, err, "Inventory not found")
 		return false
 	}
 	if h.levelRefs == nil {
@@ -130,12 +131,12 @@ func (h *InventorySourceHandler) levelRefOptions(c *gin.Context, inventoryID uui
 func (h *InventorySourceHandler) authorizeSource(c *gin.Context, sourceID uuid.UUID, write bool) (*models.AnsibleInventorySource, bool) {
 	source, err := h.sourceService.GetInventorySource(c.Request.Context(), sourceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Inventory source not found")
+		jsonapi.WriteLookupError(c, err, "Inventory source not found")
 		return nil, false
 	}
 	inventory, err := h.inventoryService.GetInventory(c.Request.Context(), source.InventoryID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Inventory not found")
+		jsonapi.WriteLookupError(c, err, "Inventory not found")
 		return nil, false
 	}
 	if !authorizeInventoryResource(c, h.authService, h.rbacService, inventory, write, "Inventory source not found") {
@@ -482,7 +483,9 @@ func (h *InventorySourceHandler) Update(c *gin.Context) {
 		opts.KeepCredentialOnly = !allowed
 	}
 
-	source, err = h.sourceService.UpdateInventorySource(c.Request.Context(), id, opts)
+	if !h.editInTurn(c, source.InventoryID, func() { source, err = h.sourceService.UpdateInventorySource(c.Request.Context(), id, opts) }) {
+		return
+	}
 	if errors.Is(err, ansible.ErrCredentialNotHeld) {
 		refuseCredentialUse(c)
 		return
@@ -515,11 +518,15 @@ func (h *InventorySourceHandler) Delete(c *gin.Context) {
 		return
 	}
 
-	if _, ok := h.authorizeSource(c, id, true); !ok {
+	source, ok := h.authorizeSource(c, id, true)
+	if !ok {
 		return
 	}
 
-	if err := h.sourceService.DeleteInventorySource(c.Request.Context(), id); err != nil {
+	if !h.editInTurn(c, source.InventoryID, func() { err = h.sourceService.DeleteInventorySource(c.Request.Context(), id) }) {
+		return
+	}
+	if err != nil {
 		apierror.Internal(c, "Failed to delete inventory source", err)
 		return
 	}
@@ -553,7 +560,9 @@ func (h *InventorySourceHandler) Sync(c *gin.Context) {
 	// Request the sync work item; a launcher of the source's pool runs it (#933, D2). The request
 	// marks the source syncing, keeping its last host count, and puts it back to failed with the
 	// reason when it fails (#885).
-	_, err = h.workItems.RequestSourceSync(c.Request.Context(), source, "manual")
+	if !h.editInTurn(c, source.InventoryID, func() { _, err = h.workItems.RequestSourceSync(c.Request.Context(), source, "manual") }) {
+		return
+	}
 	if errors.Is(err, ansible.ErrInventorySourceDisabled) {
 		jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "Inventory source is disabled")
 		return

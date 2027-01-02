@@ -71,11 +71,6 @@ func failStartedClaim(tx *gorm.DB, id string, req JobCompleteRequest) (models.Jo
 	}
 }
 
-// maxUnplacedAttempts is how many attempts a job gets when launchers report that they cannot place
-// it. A launcher doubles its pause after each, so a job outlasts some 25 minutes of a full or
-// failing cluster on a pool's only launcher.
-const maxUnplacedAttempts = 10
-
 // requeueUnplacedClaim returns a job its launcher could not place to its pool, for another attempt,
 // and reports whether it did: never an apply, not after the last attempt, and no Ansible job with
 // events, which has run whatever its launcher says. The launcher's key
@@ -83,7 +78,7 @@ const maxUnplacedAttempts = 10
 // runs under the parent start lock.
 func requeueUnplacedClaim(tx *gorm.DB, id string, req JobCompleteRequest) (models.JobType, bool, error) {
 	switch {
-	case req.Attempt >= maxUnplacedAttempts || req.Phase == "apply":
+	case req.Attempt >= models.MaxWorkItemAttempts || req.Phase == "apply":
 		return "", false, nil
 	case isWorkItem(id):
 		items := repository.NewWorkItemRepository(tx)

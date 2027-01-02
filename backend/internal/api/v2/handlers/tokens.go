@@ -184,9 +184,8 @@ func (h *TokenHandlerV2) Delete(c *gin.Context) {
 		return
 	}
 
-	// DeleteAPIKey verifies ownership (key belongs to the authenticated user).
-	if err := h.apiKeyService.DeleteAPIKey(tokenID, user.ID); err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Token not found")
+	if err := h.apiKeyService.DeleteUserToken(tokenID, user.ID); err != nil {
+		jsonapi.WriteLookupError(c, err, "Token not found")
 		return
 	}
 

@@ -6,8 +6,11 @@ package routes_test
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/michielvha/stackweaver/backend/internal/api/keyqueue"
 	v2routes "github.com/michielvha/stackweaver/backend/internal/api/v2/routes"
 	"github.com/michielvha/stackweaver/core/models"
@@ -63,5 +66,42 @@ func TestKeyQueue_DeliveryBudget(t *testing.T) {
 				f.wantRuns(t, ws, first)
 			}
 		})
+	}
+}
+
+// TestKeyQueue_AnsibleDeliveryBudget proves that a delivery which only launches job templates takes room too:
+// it waits for the inventory with its payload.
+func TestKeyQueue_AnsibleDeliveryBudget(t *testing.T) {
+	queues := v2routes.NewKeyQueues()
+	queues.WaitingDeliveries = keyqueue.NewBudget(100<<10, 1<<30)
+	f := newCaptureRoutesFixture(t, queues)
+	inventory := &models.AnsibleInventory{ID: uuid.New(), OrganizationID: f.org.ID, Name: "pushed"}
+	playbook := &models.AnsiblePlaybook{
+		ID: uuid.New(), ProjectID: f.project, Name: "pushed", VCSConnectionID: &f.conns["github"].ID,
+		VCSRepository: "infra/plays", VCSBranch: "main", PlaybookPath: "site.yml",
+	}
+	f.create(t, inventory, playbook, &models.AnsibleJobTemplate{
+		ID: uuid.New(), ProjectID: f.project, Name: "pushed", PlaybookID: playbook.ID, InventoryID: inventory.ID,
+		LaunchOnWebhook: true, AllowSimultaneous: true,
+	})
+	release := holdKey(t, queues.Inventories, inventory.ID.String())
+	wait := f.serveAll(t, map[string]*http.Request{commitID(1): f.push("github", "plays", commitID(1))})
+	eventually(t, "the launch waits", func() bool { return queues.Inventories.WaitingFor(inventory.ID.String()) == 1 })
+	refused := make(chan *httptest.ResponseRecorder, 1)
+	go func() { refused <- f.serve(f.push("github", "plays", commitID(2))) }()
+	select {
+	case w := <-refused:
+		wantRefusal(t, "the second delivery", w, http.StatusServiceUnavailable)
+	case <-time.After(settleTime):
+		t.Error("the second delivery waits with its payload, want it refused")
+		defer func() { <-refused }()
+	}
+	release()
+	allAnswered(t, wait)
+	if used := queues.WaitingDeliveries.Used(); used != 0 {
+		t.Errorf("%d bytes are taken after the deliveries, want none", used)
+	}
+	if w := f.serve(f.push("github", "plays", commitID(2))); w.Code != http.StatusOK {
+		t.Errorf("sent again, the delivery answered %d: %s", w.Code, w.Body)
 	}
 }

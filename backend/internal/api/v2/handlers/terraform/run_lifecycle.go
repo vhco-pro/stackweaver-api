@@ -205,6 +205,9 @@ func applyPhase(run *models.Run) (string, PhaseStatusTimestamps) {
 		if !started {
 			return phaseUnreachable, ts
 		}
+		if run.CanceledAfterApply() {
+			return phaseFinished, ts
+		}
 		if run.Status == models.RunStatusForceCanceled {
 			ts.ForceCanceledAt = ended
 		} else {

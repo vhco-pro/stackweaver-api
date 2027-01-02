@@ -3,6 +3,10 @@
 package gitcredential
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,6 +20,9 @@ func TestNormalizeRequest(t *testing.T) {
 		{"https", "git.example.com:8443", "acme/repo/", "git.example.com:8443", "acme/repo"},
 		{"ssh", "git.example.com:22", "acme/repo.git", "git.example.com", "acme/repo"},
 		{"ssh", "git.example.com:2222", "/group/sub/repo", "git.example.com:2222", "group/sub/repo"},
+		{"https", "dev.azure.com", "acme/My Project/_git/mod", "dev.azure.com", "acme/My Project/_git/mod"},
+		{"ssh", "ssh.dev.azure.com", "v3/acme/My%20Project/mod", "ssh.dev.azure.com", "v3/acme/My%20Project/mod"},
+		{"https", "git.example.com", "acme/100% done", "git.example.com", "acme/100% done"},
 	}
 	for _, tc := range valid {
 		r, err := NormalizeRequest(tc.protocol, tc.host, tc.path)
@@ -30,6 +37,19 @@ func TestNormalizeRequest(t *testing.T) {
 		{"https", "git.example.com", "acme/../other/repo"},
 		{"https", "user@git.example.com", "acme/repo"},
 		{"ssh", "git.example.com", "acme//repo"},
+		{"https", "git.example.com", "acme/repo "},
+		{"https", "git.example.com", "acme/repo .git"},
+		{"https", "git.example.com", " acme/repo"},
+		{"https", "git.example.com", "acme /repo"},
+		{"https", "git.example.com", "acme/%2e%2e/other/repo"},
+		{"https", "git.example.com", "acme/.%2E/other/repo"},
+		{"https", "git.example.com", "acme/%252e%252e/other/repo"},
+		{"https", "git.example.com", "acme/..%2fother/repo"},
+		{"https", "git.example.com", "acme/x%5c..%5cother"},
+		{"https", "git.example.com", "acme/x%00/repo"},
+		{"https", "git.example.com", "acme/x\r/repo"},
+		{"https", "git.example.com", "acme/100%/%2e%2e/other"},
+		{"https", "git.example.com", "acme/%" + strings.Repeat("25", 10) + "2e"},
 	} {
 		if r, err := NormalizeRequest(tc.protocol, tc.host, tc.path); err == nil {
 			t.Errorf("NormalizeRequest(%q, %q, %q) = %+v, want an error", tc.protocol, tc.host, tc.path, r)
@@ -163,7 +183,77 @@ func TestRepositoryPath(t *testing.T) {
 			t.Errorf("GitHubRepository(%q) = %q, %v; want %q", in, got, err, want)
 		}
 	}
-	if _, err := GitHubRepository("acme"); err == nil {
-		t.Error("GitHubRepository accepted a path without a repository")
+	for _, in := range []string{"acme", "acme/my repo"} {
+		if got, err := GitHubRepository(in); err == nil {
+			t.Errorf("GitHubRepository(%q) = %q, want an error", in, got)
+		}
+	}
+}
+
+// gitAsks returns the host and path Git names to its credential helper for a repository address.
+func gitAsks(t *testing.T, address string) (host, path string) {
+	t.Helper()
+	dir := t.TempDir()
+	asked := filepath.Join(dir, "asked")
+	helper := filepath.Join(dir, "helper")
+	if err := os.WriteFile(helper, []byte("#!/bin/sh\ncat > '"+asked+"'\n"), 0o700); err != nil { //nolint:gosec // G306: Git runs it
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), "git", "-c", "credential.helper=", "-c", "credential.helper="+helper, //nolint:gosec // G204: fixed arguments of the test
+		"-c", "credential.useHttpPath=true", "credential", "fill")
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=", "SSH_ASKPASS=", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+	cmd.Stdin = strings.NewReader("url=" + address + "\n\n")
+	_ = cmd.Run()                    // it fails, because the helper gives no password
+	lines, err := os.ReadFile(asked) //nolint:gosec // G304: a file of the test
+	if err != nil {
+		t.Fatalf("Git did not ask its helper for %s: %v", address, err)
+	}
+	for line := range strings.Lines(string(lines)) {
+		key, value, _ := strings.Cut(strings.TrimSuffix(line, "\n"), "=")
+		switch key {
+		case "host":
+			host = value
+		case "path":
+			path = value
+		}
+	}
+	return host, path
+}
+
+func TestSelect_ServesWhatGitAsksFor(t *testing.T) {
+	cases := []struct {
+		name, prefix, address string
+		served                bool
+	}{
+		{"a project with a space", "acme/My Project", "https://dev.azure.com/acme/My%20Project/_git/mod", true},
+		{"the organization above it", "acme", "https://acme@dev.azure.com/acme/My%20Project/_git/mod", true},
+		{"a repository with a space", "acme/My Project", "https://dev.azure.com/acme/My%20Project/_git/the%20mod", true},
+		{"a longer name", "acme/My Project", "https://dev.azure.com/acme/My%20Project%20Two/_git/mod", false},
+		{"a shorter name", "acme/My Project", "https://dev.azure.com/acme/My/_git/mod", false},
+		{"two spaces", "acme/My Project", "https://dev.azure.com/acme/My%20%20Project/_git/mod", false},
+		{"a plus sign", "acme/My Project", "https://dev.azure.com/acme/My+Project/_git/mod", false},
+		{"a tab", "acme/My Project", "https://dev.azure.com/acme/My%09Project/_git/mod", false},
+		{"a name that holds the percent form", "acme/My Project", "https://dev.azure.com/acme/My%2520Project/_git/mod", false},
+		{"a stored percent form", "acme/My%20Project", "https://dev.azure.com/acme/My%20Project/_git/mod", false},
+		{"a space at the end of a name", "acme/My Project", "https://dev.azure.com/acme/My%20Project%20/_git/mod", false},
+		{"the way up", "acme/My Project", "https://dev.azure.com/acme/My%20Project%2F..%2FOther/_git/mod", false},
+		{"the way up, encoded twice", "acme/My Project", "https://dev.azure.com/acme/My%20Project/%252e%252e/Other/_git/mod", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cred := models.GitCredential{ID: "c", Name: "c", Kind: models.GitCredentialKindHTTPSToken, Host: "dev.azure.com", PathPrefix: tc.prefix}
+			if err := cred.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			host, path := gitAsks(t, tc.address)
+			r, err := NormalizeRequest(ProtocolHTTPS, host, path)
+			ok := false
+			if err == nil {
+				_, ok = Select(r, []models.GrantedGitCredential{{Credential: cred}})
+			}
+			if ok != tc.served {
+				t.Fatalf("Git asked for %q: served = %v (%v), want %v", path, ok, err, tc.served)
+			}
+		})
 	}
 }

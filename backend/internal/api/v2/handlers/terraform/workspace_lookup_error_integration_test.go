@@ -48,17 +48,19 @@ func TestWorkspaceReadByID_LookupErrorIsNotAbsence(t *testing.T) {
 		}
 	}()
 
+	// After the failed read, the caller's access is judged on the workspace's own row, which meets the
+	// same failure once more.
 	for _, tc := range []struct {
 		name, path, table string
 		want, injections  int
 		lookupErr         error
 	}{
 		{name: "missing workspace", path: "/api/v2/workspaces/ws-" + uuid.NewString(), want: http.StatusNotFound},
-		{name: "workspace query fails", path: path, table: "workspaces", want: http.StatusServiceUnavailable, injections: 1},
-		{name: "project preload fails", path: path, table: "projects", want: http.StatusServiceUnavailable, injections: 1},
-		{name: "alias lookup fails", path: "/api/v2/terraform/workspaces/" + id, table: "workspaces", want: http.StatusServiceUnavailable, injections: 1},
+		{name: "workspace query fails", path: path, table: "workspaces", want: http.StatusServiceUnavailable, injections: 2},
+		{name: "project preload fails", path: path, table: "projects", want: http.StatusServiceUnavailable, injections: 2},
+		{name: "alias lookup fails", path: "/api/v2/terraform/workspaces/" + id, table: "workspaces", want: http.StatusServiceUnavailable, injections: 2},
 		{
-			name: "lookup retries then returns 503", path: path, table: "workspaces", want: http.StatusServiceUnavailable, injections: 3,
+			name: "lookup retries then returns 503", path: path, table: "workspaces", want: http.StatusServiceUnavailable, injections: 4,
 			lookupErr: &pgconn.PgError{Code: "40001", Message: dbErr.Error()},
 		},
 	} {

@@ -100,6 +100,20 @@ func TestOrganizationCreate_AnsibleJobRetentionDaysIsStoredAsSent(t *testing.T) 
 	router.GET("/api/v2/organizations/:name", orgH.Get)
 	router.PATCH("/api/v2/organizations/:name", orgH.Update)
 
+	t.Run("the modules Run Command may run", func(t *testing.T) {
+		name := "orgret-modules-" + sfx
+		t.Cleanup(func() { deleteOrganizationsByName(db, []string{name}) })
+		code, body := storedAsSentCall(t, router, http.MethodPost, "/api/v2/organizations", creator.ID,
+			storedAsSentDocument(t, "organizations", map[string]any{"name": name, "email": name + "@test.local", "ansible-adhoc-modules": "ping"}))
+		if code != http.StatusCreated {
+			t.Fatalf("create = %d, want 201 (%s)", code, body)
+		}
+		_, body = storedAsSentCall(t, router, http.MethodGet, "/api/v2/organizations/"+name, creator.ID, "")
+		if _, read := storedAsSentResource(t, body); read["ansible-adhoc-modules"] != "ping" {
+			t.Errorf("the new organization allows %q, want ping", read["ansible-adhoc-modules"])
+		}
+	})
+
 	const attr = "ansible-job-retention-days"
 	readBack := func(t *testing.T, orgName string, want int) {
 		t.Helper()

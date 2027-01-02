@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"time"
@@ -205,39 +206,69 @@ func (d *Dispatcher) PushAnsible(ctx context.Context, c PushChange) (Reached, er
 	return reached.total(), err
 }
 
+// pushedInventories are the inventories of a push's branch. A failure is logged and returned for a repeat.
+func (d *Dispatcher) pushedInventories(ctx context.Context, c *PushChange, conns map[uuid.UUID]bool) ([]models.AnsibleInventory, error) {
+	if d.Inventories == nil {
+		return nil, nil
+	}
+	inventories, err := d.Inventories.MatchRepositoryDelivery(ctx, c.Provider, c.Repository, c.RepositoryID, slices.Collect(maps.Keys(conns)), c.Branch)
+	if err != nil {
+		logger.Errorf("Finding the inventories of %s@%s: %v", c.Repository, c.Branch, err)
+	}
+	return d.KeepInventories(ctx, inventories, conns), repeatable(err)
+}
+
+// pushedPlaybooks is pushedInventories for playbooks.
+func (d *Dispatcher) pushedPlaybooks(ctx context.Context, c *PushChange, conns map[uuid.UUID]bool) ([]models.AnsiblePlaybook, error) {
+	if d.Playbooks == nil {
+		return nil, nil
+	}
+	playbooks, err := d.Playbooks.MatchRepositoryDelivery(ctx, c.Provider, c.Repository, c.RepositoryID, slices.Collect(maps.Keys(conns)), c.Branch)
+	if err != nil {
+		logger.Errorf("Finding the playbooks of %s@%s: %v", c.Repository, c.Branch, err)
+	}
+	return d.KeepPlaybooks(ctx, playbooks, conns), repeatable(err)
+}
+
+// PushedAnsible returns the connections through which a push reaches an inventory or a playbook, for its
+// admission check.
+func (d *Dispatcher) PushedAnsible(ctx context.Context, change PushChange) []uuid.UUID {
+	conns := connections(change.Targets, ownsAnsible)
+	if len(conns) == 0 {
+		return nil
+	}
+	reached := map[uuid.UUID]bool{}
+	inventories, _ := d.pushedInventories(ctx, &change, conns)
+	for i := range inventories {
+		reached[*inventories[i].VCSConnectionID] = true
+	}
+	playbooks, _ := d.pushedPlaybooks(ctx, &change, conns)
+	for i := range playbooks {
+		reached[*playbooks[i].VCSConnectionID] = true
+	}
+	return slices.Collect(maps.Keys(reached))
+}
+
 func (d *Dispatcher) pushAnsible(ctx context.Context, c *PushChange, reached *byOrganization) error {
 	conns := connections(c.Targets, ownsAnsible)
 	if len(conns) == 0 {
 		return nil
 	}
-	var errs []error
-	if d.Inventories != nil {
-		inventories, err := d.Inventories.MatchRepositoryDelivery(ctx, c.Provider, c.Repository, c.RepositoryID, slices.Collect(maps.Keys(conns)), c.Branch)
-		if err != nil {
-			logger.Errorf("Finding the inventories of %s@%s: %v", c.Repository, c.Branch, err)
-			errs = append(errs, repeatable(err))
-		}
-		for _, inv := range d.KeepInventories(ctx, inventories, conns) {
-			if on, err := d.goesOn(ctx, c, *inv.VCSConnectionID, reached); !on {
-				errs = append(errs, err)
-				continue
-			}
-			counted, err := d.RequestInventorySync(ctx, &inv, c.Source)
+	inventories, err := d.pushedInventories(ctx, c, conns)
+	errs := []error{err}
+	for _, inv := range inventories {
+		if on, err := d.goesOn(ctx, c, *inv.VCSConnectionID, reached); !on {
 			errs = append(errs, err)
-			if counted {
-				reached.of(*inv.VCSConnectionID).Inventories++
-			}
+			continue
+		}
+		counted, err := d.RequestInventorySync(ctx, &inv, c.Source)
+		errs = append(errs, err)
+		if counted {
+			reached.of(*inv.VCSConnectionID).Inventories++
 		}
 	}
-	if d.Playbooks != nil {
-		playbooks, err := d.Playbooks.MatchRepositoryDelivery(ctx, c.Provider, c.Repository, c.RepositoryID, slices.Collect(maps.Keys(conns)), c.Branch)
-		if err != nil {
-			logger.Errorf("Finding the playbooks of %s@%s: %v", c.Repository, c.Branch, err)
-			errs = append(errs, repeatable(err))
-		}
-		errs = append(errs, d.pushPlaybooks(ctx, c, d.KeepPlaybooks(ctx, playbooks, conns), reached))
-	}
-	return errors.Join(errs...)
+	playbooks, err := d.pushedPlaybooks(ctx, c, conns)
+	return errors.Join(append(errs, err, d.pushPlaybooks(ctx, c, playbooks, reached))...)
 }
 
 // SyncPlaybooks is the part of PushAnsible for playbooks that are already matched.
@@ -274,6 +305,9 @@ func (d *Dispatcher) pushPlaybooks(ctx context.Context, c *PushChange, playbooks
 			d.CaptureRequested(capture)
 		}
 		_, err = d.LaunchTemplates(ctx, pb, c, capture)
+		if t := c.target(*pb.VCSConnectionID); !current(t) {
+			r.newerCommit = t.NewerCommit
+		}
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
@@ -287,8 +321,8 @@ func notForChange(err error) bool {
 
 // LaunchTemplates launches every template of the playbook that opted into push launches, once for the push,
 // and returns how many it launched. The jobs wait for capture and run it, so they run what was pushed.
-// Without one they would run what was published before the push, so none is launched. The opt-in is checked
-// on every attempt of a launch.
+// Without one they would run what was published before the push, so none is launched. The opt-in, and that no
+// newer commit took the branch over while the launch waited, are checked on every attempt of a launch.
 func (d *Dispatcher) LaunchTemplates(ctx context.Context, pb *models.AnsiblePlaybook, c *PushChange, capture *models.WorkItem) (launched int, err error) {
 	if d.Templates == nil || d.Jobs == nil || capture == nil {
 		return 0, nil
@@ -298,14 +332,31 @@ func (d *Dispatcher) LaunchTemplates(ctx context.Context, pb *models.AnsiblePlay
 		logger.Errorf("Push launch: listing the templates of playbook %s: %v", pb.ID, err)
 		return 0, repeatable(err)
 	}
+	var t *Target
+	if pb.VCSConnectionID != nil {
+		t = c.target(*pb.VCSConnectionID)
+	}
+	newer := ""
+	stillLatest := func(tx *gorm.DB) (err error) {
+		if newer, err = overtaken(tx.Statement.Context, repository.NewVCSPollRepository(tx), t, c.Commit); err == nil && newer != "" {
+			err = errOvertaken
+		}
+		return err
+	}
 	var errs []error
 	for i := range templates {
 		template := &templates[i]
-		launch := func(atHead bool) (*models.AnsibleJob, error) {
-			return d.Jobs.LaunchUnattended(ctx, template.ID, coreansible.TemplateLaunchOverrides{
-				PlaybookCapture: capture.ID, LaunchType: models.JobLaunchWebhook,
-				Push: &coreansible.PushLaunch{Ref: c.Branch, Commit: c.Commit, AtHead: atHead},
-			}, nil)
+		launch := func(atHead bool) (job *models.AnsibleJob, err error) {
+			waitErr := d.InventoryQueue.Do(ctx, template.InventoryID.String(), func() {
+				job, err = d.Jobs.LaunchUnattended(ctx, template.ID, coreansible.TemplateLaunchOverrides{
+					PlaybookCapture: capture.ID, LaunchType: models.JobLaunchWebhook,
+					Push: &coreansible.PushLaunch{Ref: c.Branch, Commit: c.Commit, AtHead: atHead, Current: stillLatest},
+				}, nil)
+			})
+			if waitErr != nil {
+				return nil, fmt.Errorf("waiting for the inventory's other launches: %w", waitErr)
+			}
+			return job, err
 		}
 		job, err := launch(c.AtHead)
 		if errors.Is(err, coreansible.ErrPushPassed) && d.playbookAt(ctx, pb, c.Commit) {
@@ -313,6 +364,10 @@ func (d *Dispatcher) LaunchTemplates(ctx context.Context, pb *models.AnsiblePlay
 			job, err = launch(true)
 		}
 		switch {
+		case errors.Is(err, errOvertaken):
+			logger.Infof("Push launch: push to %s@%s starts no job of template %q: %s was overtaken by %s", c.Repository, c.Branch, template.Name, c.Commit, newer)
+			t.NewerCommit = newer
+			return launched, errors.Join(errs...)
 		case errors.Is(err, coreansible.ErrPushLaunched), errors.Is(err, coreansible.ErrPushPassed):
 			logger.Infof("Push launch: push to %s@%s at %s starts no job of template %q: %v", c.Repository, c.Branch, c.Commit, template.Name, err)
 		case errors.Is(err, coreansible.ErrWebhookLaunchOff):
@@ -400,6 +455,19 @@ func (d *Dispatcher) RequestInventorySync(ctx context.Context, inv *models.Ansib
 	timeout := cmp.Or(d.SyncTimeout, defaultSyncTimeout)
 	ctx, cancel := context.WithTimeout(base, timeout)
 	defer cancel()
+	// The record of a failure takes the inventory's lock as well, so it is written in the same turn.
+	if err := d.InventoryQueue.Do(ctx, inv.ID.String(), func() {
+		counted, retry = d.requestInventorySync(ctx, base, timeout, inv, triggeredBy)
+	}); err != nil {
+		logger.Errorf("Requesting a sync of inventory %s: waiting for its turn: %v", inv.ID, err)
+		return false, repeatable(err)
+	}
+	return counted, retry
+}
+
+// requestInventorySync is RequestInventorySync in the inventory's turn. ctx bounds the request; the
+// failure's record has timeout of its own, from base.
+func (d *Dispatcher) requestInventorySync(ctx, base context.Context, timeout time.Duration, inv *models.AnsibleInventory, triggeredBy string) (counted bool, retry error) {
 	source := coreansible.SourceOf(inv)
 	_, err := d.WorkItems.RequestInventorySyncOf(ctx, inv, triggeredBy, source)
 	if errors.Is(err, coreansible.ErrSyncSourceChanged) {
@@ -429,12 +497,12 @@ func (d *Dispatcher) RequestInventorySync(ctx context.Context, inv *models.Ansib
 	case !refused:
 		reason = coreansible.FirstSyncRetryReason
 	}
-	recordCtx, recordCancel := context.WithTimeout(base, timeout)
-	defer recordCancel()
+	recording, cancel := context.WithTimeout(base, timeout)
+	defer cancel()
 	// The refusal or failure is counted once it is recorded, or left to an active sync of the
 	// inventory or a later status write; a record refused because the source changed, or one that
 	// failed, is not.
-	if recErr := d.WorkItems.RecordFileSyncFailure(recordCtx, inv.ID, reason, coreansible.WebhookSyncFailure, coreansible.ForSource(source), coreansible.ObservedVersion(inv.SyncStatusVersion)); recErr != nil {
+	if recErr := d.WorkItems.RecordFileSyncFailure(recording, inv.ID, reason, coreansible.WebhookSyncFailure, coreansible.ForSource(source), coreansible.ObservedVersion(inv.SyncStatusVersion)); recErr != nil {
 		if errors.Is(recErr, coreansible.ErrSyncSourceChanged) {
 			return false, nil
 		}

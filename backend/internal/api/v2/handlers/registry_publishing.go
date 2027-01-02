@@ -128,7 +128,7 @@ func (h *RegistryPublishingHandler) resolveUserAndOrg(c *gin.Context, orgName st
 	}
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return nil, nil, false
 	}
 	return user, org, true
@@ -311,6 +311,8 @@ type UpdateRegistryModuleRequest struct {
 			VCSConnectionID jsonapi.NotNull[uuid.UUID] `json:"vcs_connection_id,omitempty"`
 			VCSRepository   *string                    `json:"vcs_repository,omitempty"`
 			VCSRepositoryID jsonapi.NotNull[string]    `json:"vcs-repository-id,omitempty"`
+			Description     jsonapi.NotNull[string]    `json:"description,omitempty"`
+			AutoPublishTags jsonapi.NotNull[bool]      `json:"auto_publish_tags,omitempty"`
 		} `json:"attributes"`
 	} `json:"data" binding:"required"`
 }
@@ -322,7 +324,8 @@ func (r *UpdateRegistryModuleRequest) PrimaryType() (string, bool) {
 	return r.Data.Type, true
 }
 
-// UpdateModule changes a module's repository while preserving its registry address and versions.
+// UpdateModule changes a module's repository, description or tag publishing while preserving its registry
+// address and versions.
 func (h *RegistryPublishingHandler) UpdateModule(c *gin.Context) {
 	_, org, ok := h.requireModuleManage(c, c.Param("name"))
 	if !ok {
@@ -330,7 +333,7 @@ func (h *RegistryPublishingHandler) UpdateModule(c *gin.Context) {
 	}
 	module, err := h.moduleRepo.GetByOrganizationAndName(org.ID, c.Param("module_name"), c.Param("provider"))
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Module not found")
+		jsonapi.WriteLookupError(c, err, "Module not found")
 		return
 	}
 	var req UpdateRegistryModuleRequest
@@ -349,6 +352,15 @@ func (h *RegistryPublishingHandler) UpdateModule(c *gin.Context) {
 		jsonapi.WriteNullRefused(c, "data.attributes.vcs-repository-id", "omit the ID to keep the repository binding")
 		return
 	}
+	if attrs.Description.Null {
+		jsonapi.WriteNullRefused(c, "data.attributes.description", "send an empty description to clear it")
+		return
+	}
+	if attrs.AutoPublishTags.Null {
+		jsonapi.WriteNullRefused(c, "data.attributes.auto_publish_tags", "send true or false, or omit it to keep the setting")
+		return
+	}
+	settings := repository.ModuleSettings{Description: attrs.Description.Pointer(), AutoPublishTags: attrs.AutoPublishTags.Pointer()}
 	connectionID, name := module.VCSConnectionID, module.VCSRepository
 	if attrs.VCSConnectionID.Present {
 		connectionID = attrs.VCSConnectionID.Pointer()
@@ -358,7 +370,7 @@ func (h *RegistryPublishingHandler) UpdateModule(c *gin.Context) {
 	}
 	keepsBinding := !attrs.VCSRepositoryID.Present && name == module.VCSRepository && reflect.DeepEqual(connectionID, module.VCSConnectionID)
 	if keepsBinding && !attrs.VCSConnectionID.Present {
-		jsonapi.WriteDocument(c, http.StatusOK, publishedModuleResource(module))
+		h.saveModuleSettings(c, module, settings)
 		return
 	}
 	if connectionID == nil || name == "" {
@@ -372,7 +384,7 @@ func (h *RegistryPublishingHandler) UpdateModule(c *gin.Context) {
 		return
 	}
 	if keepsBinding {
-		jsonapi.WriteDocument(c, http.StatusOK, publishedModuleResource(module))
+		h.saveModuleSettings(c, module, settings)
 		return
 	}
 	if conn.Provider == models.VCSProviderGit {
@@ -385,7 +397,7 @@ func (h *RegistryPublishingHandler) UpdateModule(c *gin.Context) {
 	if !ok {
 		return
 	}
-	err = h.moduleRepo.UpdateRepository(ctx, module, conn, binding.ConfiguredName, binding.ID, binding.CurrentName)
+	err = h.moduleRepo.UpdateRepository(ctx, module, conn, binding.ConfiguredName, binding.ID, binding.CurrentName, settings)
 	if apierror.StateMutationConflict(c, err) {
 		return
 	}
@@ -395,6 +407,19 @@ func (h *RegistryPublishingHandler) UpdateModule(c *gin.Context) {
 	}
 	if err != nil {
 		jsonapi.WriteError(c, http.StatusInternalServerError, "Internal Server Error", "Could not save the module repository.")
+		return
+	}
+	jsonapi.WriteDocument(c, http.StatusOK, publishedModuleResource(module))
+}
+
+// saveModuleSettings stores the settings of a module that keeps its repository and answers with the module.
+func (h *RegistryPublishingHandler) saveModuleSettings(c *gin.Context, module *models.Module, settings repository.ModuleSettings) {
+	if err := h.moduleRepo.UpdateSettings(c.Request.Context(), module, settings); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Module not found")
+			return
+		}
+		apierror.Internal(c, "Could not save the module", err)
 		return
 	}
 	jsonapi.WriteDocument(c, http.StatusOK, publishedModuleResource(module))
@@ -415,7 +440,7 @@ func (h *RegistryPublishingHandler) DeleteModule(c *gin.Context) {
 	// Get module
 	module, err := h.moduleRepo.GetByOrganizationAndName(org.ID, moduleName, provider)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Module not found")
+		jsonapi.WriteLookupError(c, err, "Module not found")
 		return
 	}
 
@@ -500,7 +525,7 @@ func (h *RegistryPublishingHandler) ListModules(c *gin.Context) {
 	page, perPage := jsonapi.PageParams(c, 100, 100)
 	modules, total, err := h.moduleRepo.List(&org.ID, "", nil, perPage, jsonapi.Offset(page, perPage))
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusInternalServerError, "Internal Server Error", err.Error())
+		jsonapi.WriteLookupError(c, err, "Module not found")
 		return
 	}
 
@@ -512,7 +537,7 @@ func (h *RegistryPublishingHandler) ListModules(c *gin.Context) {
 		var publishedAt time.Time
 		var downloads int
 
-		if len(m.Versions) > 0 { // newest first
+		if len(m.Versions) > 0 { // highest first
 			latestVersion = m.Versions[0].Version
 			publishedAt = m.Versions[0].PublishedAt
 			downloads = m.Versions[0].Downloads
@@ -545,7 +570,7 @@ func (h *RegistryPublishingHandler) GetModule(c *gin.Context) {
 
 	module, err := h.moduleRepo.GetByOrganizationAndName(org.ID, moduleName, provider)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Module not found")
+		jsonapi.WriteLookupError(c, err, "Module not found")
 		return
 	}
 
@@ -590,21 +615,20 @@ func (h *RegistryPublishingHandler) ListModuleVersions(c *gin.Context) {
 	// Get module
 	module, err := h.moduleRepo.GetByOrganizationAndName(org.ID, moduleName, provider)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Module not found")
+		jsonapi.WriteLookupError(c, err, "Module not found")
 		return
 	}
 
 	// Get versions
 	versions, err := h.moduleVersionRepo.ListByModule(module.ID)
 	if err != nil {
-		logger.Errorf("Error listing versions for module %s/%s/%s: %v", orgName, moduleName, provider, err)
-		jsonapi.WriteError(c, http.StatusInternalServerError, "Internal Server Error", err.Error())
+		jsonapi.WriteLookupError(c, err, "Module not found")
 		return
 	}
 
 	logger.Infof("ListModuleVersions: Found %d version(s) for module %s/%s/%s", len(versions), orgName, moduleName, provider)
 
-	// Format response (sort by published_at DESC - latest first)
+	// Format response (highest version first)
 	data := make([]jsonapi.Resource[PublishedModuleVersionAttributes], len(versions))
 	for i, v := range versions {
 		// Convert JSONB fields to proper format
@@ -662,7 +686,7 @@ func (h *RegistryPublishingHandler) PublishVersion(c *gin.Context) {
 	// Get module
 	module, err := h.moduleRepo.GetByOrganizationAndName(org.ID, moduleName, provider)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Module not found")
+		jsonapi.WriteLookupError(c, err, "Module not found")
 		return
 	}
 
@@ -837,14 +861,14 @@ func (h *RegistryPublishingHandler) DeleteModuleVersion(c *gin.Context) {
 	// Get module
 	module, err := h.moduleRepo.GetByOrganizationAndName(org.ID, moduleName, provider)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Module not found")
+		jsonapi.WriteLookupError(c, err, "Module not found")
 		return
 	}
 
 	// Get version
 	version, err := h.moduleVersionRepo.GetByModuleAndVersion(module.ID, versionStr)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Version not found")
+		jsonapi.WriteLookupError(c, err, "Version not found")
 		return
 	}
 

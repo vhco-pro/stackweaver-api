@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -726,10 +727,15 @@ func (s *Service) DeleteAPIKeysForRunner(runnerID uuid.UUID) error {
 	return s.apiKeyRepo.DeleteByScope(runnerScopes(runnerID)...)
 }
 
-// ListAPIKeys lists a user's org-bound automation keys (kind="org").
-// User-bound tokens are listed separately via ListUserTokens.
+// ListAPIKeys lists the organization automation keys the user manages in Settings.
 func (s *Service) ListAPIKeys(userID uuid.UUID) ([]*models.APIKey, error) {
-	return s.apiKeyRepo.GetByUserIDAndKind(userID, models.APIKeyKindOrg)
+	keys, err := s.apiKeyRepo.GetByUserIDAndKind(userID, models.APIKeyKindOrg)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(keys, func(key *models.APIKey) bool {
+		return !isAccountManagedKey(key)
+	}), nil
 }
 
 // ListUserTokens lists a user's user-bound (acts-as-user) tokens (kind="user").
@@ -737,41 +743,52 @@ func (s *Service) ListUserTokens(userID uuid.UUID) ([]*models.APIKey, error) {
 	return s.apiKeyRepo.GetByUserIDAndKind(userID, models.APIKeyKindUser)
 }
 
-// GetAPIKey gets a single API key by ID (for the owner)
+// GetAPIKey gets a Settings automation key by ID for its owner.
 func (s *Service) GetAPIKey(id uuid.UUID, userID uuid.UUID) (*models.APIKey, error) {
-	apiKey, err := s.apiKeyRepo.GetByID(id)
+	return s.getManagedKey(id, userID, models.APIKeyKindOrg)
+}
+
+// isAccountManagedKey identifies personal tokens and Settings automation keys.
+// JIT credentials belong to the agent pool even when a user minted them.
+func isAccountManagedKey(key *models.APIKey) bool {
+	return !key.IsJITToken && IsPersonal(key, nil)
+}
+
+func (s *Service) getManagedKey(id, userID uuid.UUID, kind string) (*models.APIKey, error) {
+	apiKey, err := s.apiKeyRepo.GetOwned(id, userID)
 	if err != nil {
 		return nil, err
 	}
 
-	// Verify ownership
-	if apiKey.UserID == nil || *apiKey.UserID != userID {
-		return nil, fmt.Errorf("API key not found")
+	if apiKey.Kind != kind || !isAccountManagedKey(apiKey) {
+		return nil, gorm.ErrRecordNotFound
 	}
 
 	return apiKey, nil
 }
 
-// DeleteAPIKey deletes an API key
-func (s *Service) DeleteAPIKey(id uuid.UUID, userID uuid.UUID) error {
-	_, err := s.RemoveAPIKey(id, userID)
-	return err
+// DeleteUserToken revokes a personal token for its owner.
+func (s *Service) DeleteUserToken(id, userID uuid.UUID) error {
+	if _, err := s.getManagedKey(id, userID, models.APIKeyKindUser); err != nil {
+		return err
+	}
+	removed, err := s.apiKeyRepo.RemoveOwned(id, userID)
+	if err != nil {
+		return err
+	}
+	if !removed {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
 }
 
-// RemoveAPIKey deletes the owner's key as DeleteAPIKey does and reports whether the DELETE removed
-// it: false for a key another request removed after the ownership read.
+// RemoveAPIKey deletes a Settings automation key and reports whether this request removed it.
 func (s *Service) RemoveAPIKey(id uuid.UUID, userID uuid.UUID) (removed bool, err error) {
-	// Verify ownership
-	apiKey, err := s.apiKeyRepo.GetByID(id)
-	if err != nil {
+	if _, err := s.GetAPIKey(id, userID); err != nil {
 		return false, err
 	}
 
-	if apiKey.UserID == nil || *apiKey.UserID != userID {
-		return false, fmt.Errorf("API key not found")
-	}
-
-	return s.apiKeyRepo.Remove(id)
+	return s.apiKeyRepo.RemoveOwned(id, userID)
 }
 
 // VerifyAPIKey verifies an API key and returns the associated API key record

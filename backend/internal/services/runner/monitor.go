@@ -34,6 +34,8 @@ type MonitorService struct {
 	// onlyRuns limits endAbandonedRuns to these runs. Tests set it, so that they end no run they did not
 	// create in whatever database they use; nil is every run.
 	onlyRuns []string
+	// onlyItems limits endWorkItems in the same way.
+	onlyItems []string
 }
 
 // JobTokenRevoker revokes every job token of a job (apikey.Service.RevokeJobTokens).
@@ -65,6 +67,12 @@ const RecoveryGrace = OfflineAfter + time.Minute
 const AbandonedAfter = 30 * time.Minute
 
 const abandonedMessage = "Run waited more than 30 minutes and could not start: no launcher of its pool was online, or its configuration never arrived"
+
+// The reasons of the work items the monitor ends (#1260, D1 and D3).
+const (
+	abandonedItemMessage = "No launcher that can do this work was online in its pool for 30 minutes. Start one and try again."
+	lastAttemptMessage   = "Its launcher was lost in the last of ten attempts."
+)
 
 const monitorBudget = 5 * time.Second
 
@@ -185,8 +193,10 @@ func (s *MonitorService) markStaleRunners(ctx context.Context) {
 	// lock, after the offline marking above has committed (#1166, D1). An item a pass does not reach
 	// stays running for its offline runner, so the next pass finds it again.
 	recovered := s.recoverLostSyncs(cycleCtx, observed)
+	s.endWorkItems(cycleCtx, observed, repository.LostLastAttempts(), lastAttemptMessage)
 	if !observed.Before(s.healthySince.Add(AbandonedAfter)) {
 		s.endAbandonedRuns(cycleCtx)
+		s.endWorkItems(cycleCtx, observed, repository.AbandonedWorkItems(time.Now().Add(-AbandonedAfter)), abandonedItemMessage)
 	}
 	if marked > 0 {
 		logger.Infof("Marked %d runner(s) as offline (no heartbeat for %v)", marked, s.threshold)
@@ -227,6 +237,52 @@ func (s *MonitorService) endAbandonedRuns(ctx context.Context) {
 	}
 }
 
+// endWorkItems ends the work items rule selects, each in its own transaction. One that is busy or cannot be
+// ended is left for the next cycle and holds up no other.
+func (s *MonitorService) endWorkItems(ctx context.Context, started time.Time, rule repository.WorkItemRule, reason string) {
+	if s.runRepo == nil || s.revoker == nil {
+		return
+	}
+	db := s.runnerRepo.DB().WithContext(ctx)
+	items, err := repository.NewWorkItemRepository(db).ListByRule(ctx, rule)
+	if err != nil {
+		logger.Warnf("Finding work items to end: %v", err)
+		return
+	}
+	runtime := ansible.NewWorkItemRuntime(db, nil, nil)
+	for i := range items {
+		id := items[i].ID
+		if s.onlyItems != nil && !slices.Contains(s.onlyItems, id) {
+			continue
+		}
+		if s.budgetError(ctx, started) != nil {
+			return
+		}
+		ended, err := runtime.EndByRule(ctx, id, rule, reason, func(tx *gorm.DB) error { return s.revokeWorkItemTokens(tx, id) })
+		if err != nil {
+			logger.Warnf("Ending a %s: %v", items[i].Kind, err)
+		} else if ended {
+			logger.Infof("Ended %s %s: %s", items[i].Kind, id, reason)
+		}
+	}
+}
+
+// revokeWorkItemTokens revokes the job tokens of a work item, in tx when the revoker can.
+func (s *MonitorService) revokeWorkItemTokens(tx *gorm.DB, id string) error {
+	revoke := s.revoker.RevokeJobTokens
+	if transactional, ok := s.revoker.(interface {
+		RevokeJobTokensInTransaction(*gorm.DB, models.JobType, string) error
+	}); ok {
+		revoke = func(kind models.JobType, jobID string) error {
+			return transactional.RevokeJobTokensInTransaction(tx, kind, jobID)
+		}
+	}
+	if err := revoke(models.JobTypeWorkItem, id); err != nil {
+		return fmt.Errorf("revoking the job tokens of work item %s: %w", id, err)
+	}
+	return nil
+}
+
 // recoverLostSyncs settles the running inventory syncs of lost launchers, each in its own transaction
 // that takes the item's organization and its inventory's sync lock first, then the work item and the
 // runner row, re-queues the item and revokes its job tokens (#1166, D1). An item whose organization or
@@ -257,14 +313,8 @@ func (s *MonitorService) recoverLostSyncs(ctx context.Context, started time.Time
 			if err != nil || !settled {
 				return err
 			}
-			if transactional, ok := s.revoker.(interface {
-				RevokeJobTokensInTransaction(*gorm.DB, models.JobType, string) error
-			}); ok {
-				if err := transactional.RevokeJobTokensInTransaction(tx, models.JobTypeWorkItem, id); err != nil {
-					return fmt.Errorf("revoking the job tokens of lost sync %s: %w", id, err)
-				}
-			} else if err := s.revoker.RevokeJobTokens(models.JobTypeWorkItem, id); err != nil {
-				return fmt.Errorf("revoking the job tokens of lost sync %s: %w", id, err)
+			if err := s.revokeWorkItemTokens(tx, id); err != nil {
+				return err
 			}
 			recovered++
 			return nil

@@ -117,6 +117,35 @@ const inventoryProjectForbidden = "You don't have permission to run jobs in the 
 
 const playbookInventoriesForbidden = "Changing what this playbook runs requires permission to run jobs in the project of every inventory its job templates use"
 
+const constructedInputsForbidden = "Changing what this inventory builds requires read access to every input inventory and permission to run jobs in its project"
+
+// errConstructedInputs refuses a change of what a constructed inventory builds.
+var errConstructedInputs = errors.New("the constructed inventory has inputs the caller may not run jobs on")
+
+// buildCheck is mayUseInventories for a change of what jobs on a constructed inventory do on the hosts of
+// its inputs: an edit of the inventory, or a write to a host or group of its last build, which jobs run on
+// until the next one. It answers errConstructedInputs when the caller may not.
+func buildCheck(c *gin.Context, authService *auth.Service, rbacService *rbac.Service) ansible.BuildCheck {
+	user, userErr := authService.GetUserFromContext(c) // here, so the transaction needs no second connection
+	return func(tx *gorm.DB, constructed *models.AnsibleInventory, inputs []models.AnsibleInventory) error {
+		if userErr != nil {
+			return fmt.Errorf("reading the caller: %w", userErr)
+		}
+		project := uuid.Nil // of an inventory of the whole organization, which has none
+		if constructed.ProjectID != nil {
+			project = *constructed.ProjectID
+		}
+		use, err := mayUseInventories(c, rbacService.On(tx), user.ID, project, rbac.PermissionAnsibleJobExecute, inputs)
+		if err != nil {
+			return fmt.Errorf("checking permission to run jobs on the inventory's inputs: %w", err)
+		}
+		if !use.read || !use.run {
+			return errConstructedInputs
+		}
+		return nil
+	}
+}
+
 // namedInventoryAccepted is mayUseInventories for a write that saves the inventory in something of
 // the project, read through db. One the caller may not read answers as one that does not exist.
 // pointer is where the request names it, or empty when it does not.

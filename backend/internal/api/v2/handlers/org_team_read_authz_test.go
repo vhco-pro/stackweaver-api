@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -262,6 +263,62 @@ func TestOrgTeamReadAuthz(t *testing.T) {
 					t.Errorf("reading memberships with an unavailable team lookup = %d, want 500", got)
 				}
 			})
+		}
+	})
+
+	t.Run("association failure preserves concealed responses", func(t *testing.T) {
+		secret := &models.Team{ID: uuid.New(), OrganizationID: orgA.ID, Name: "secret-" + sfx, Visibility: "secret"}
+		access := &models.TeamOrganizationAccess{ID: uuid.New(), TeamID: secret.ID}
+		t.Cleanup(func() {
+			if err := db.Delete(access).Error; err != nil {
+				t.Error(err)
+			}
+			if err := db.Delete(secret).Error; err != nil {
+				t.Error(err)
+			}
+		})
+		for _, row := range []any{secret, access} {
+			if err := db.Create(row).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		const hook = "test:team_access_unavailable"
+		if err := db.Callback().Query().After("gorm:query").Before("gorm:after_query").Register(hook, func(tx *gorm.DB) {
+			if tx.Statement.Table != "team_organization_accesses" {
+				return
+			}
+			rows := tx.Statement.ReflectValue
+			if rows.Kind() != reflect.Slice {
+				return
+			}
+			for i := 0; i < rows.Len(); i++ {
+				row := rows.Index(i)
+				if row.Kind() == reflect.Pointer {
+					row = row.Elem()
+				}
+				if got, ok := row.Interface().(models.TeamOrganizationAccess); ok && got.TeamID == secret.ID {
+					_ = tx.AddError(errors.New("team access preload unavailable"))
+				}
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := db.Callback().Query().Remove(hook); err != nil {
+				t.Error(err)
+			}
+		}()
+		named := "/organizations/" + orgA.Name + "/teams/"
+		for _, pair := range [][2]string{{named + secret.Name, named + "absent"}, {"/teams/" + secret.ID.String(), "/teams/" + uuid.NewString()}} {
+			got := authzRequest(t, router, http.MethodGet, pair[0], member.ID, nil)
+			want := authzRequest(t, router, http.MethodGet, pair[1], member.ID, nil)
+			if want.Code != http.StatusNotFound || got.Code != want.Code || got.Body.String() != want.Body.String() {
+				t.Errorf("GET %s: hidden team answers %d %s, absent %d %s", pair[0], got.Code, got.Body, want.Code, want.Body)
+			}
+			visible := authzRequest(t, router, http.MethodGet, pair[0], owner.ID, nil)
+			if visible.Code != http.StatusServiceUnavailable {
+				t.Errorf("GET %s as owner: got %d %s, want 503", pair[0], visible.Code, visible.Body)
+			}
 		}
 	})
 }

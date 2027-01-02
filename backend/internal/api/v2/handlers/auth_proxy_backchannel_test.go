@@ -509,7 +509,7 @@ func TestBackchannel_Verify_KidRotation_ForceRefreshAndRetry(t *testing.T) {
 	v := newBackchannelVerifier(jwksServer.URL, "", clientID, http.DefaultClient, issuer)
 
 	// Warm the cache with keyA.
-	if _, err := v.getKeys(context.Background(), false); err != nil {
+	if _, err := v.getKeys(context.Background()); err != nil {
 		t.Fatalf("initial getKeys: %v", err)
 	}
 
@@ -580,7 +580,7 @@ func TestBackchannel_Verify_KnownKidBadSig_DoesNotRefresh(t *testing.T) {
 	v := newBackchannelVerifier(jwksServer.URL, "", "test-client", http.DefaultClient, issuer)
 
 	// Warm cache (1 fetch).
-	if _, err := v.getKeys(context.Background(), false); err != nil {
+	if _, err := v.getKeys(context.Background()); err != nil {
 		t.Fatalf("initial getKeys: %v", err)
 	}
 	wantInitial := fetches

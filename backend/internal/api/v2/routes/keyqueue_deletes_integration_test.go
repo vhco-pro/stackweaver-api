@@ -30,7 +30,13 @@ type deleteFixture struct {
 
 func newDeleteFixture(t *testing.T, queues v2routes.KeyQueues) *deleteFixture {
 	t.Helper()
-	f := &deleteFixture{keyQueueFixture: newKeyQueueFixture(t, queues, nil), project: uuid.New()}
+	return ownedFixture(t, newKeyQueueFixture(t, queues, nil))
+}
+
+// ownedFixture gives the organization of base a project and an owner.
+func ownedFixture(t *testing.T, base *keyQueueFixture) *deleteFixture {
+	t.Helper()
+	f := &deleteFixture{keyQueueFixture: base, project: uuid.New()}
 	sfx := uuid.NewString()[:8]
 	user := &models.User{ID: uuid.New(), ZitadelSubject: "deletes-" + sfx, Email: "deletes-" + sfx + "@test.local"}
 	owners := &models.Team{ID: uuid.New(), OrganizationID: f.org.ID, Name: "owners"}

@@ -429,7 +429,7 @@ func TestPublishProviderPlatform(t *testing.T) {
 	}
 
 	keyID, sign := registerPublisher(t)
-	binary := []byte("first provider binary")
+	binary := providerArchive("first provider binary")
 	t.Run("key_deleted_after_lookup", func(t *testing.T) {
 		keyID, sign := registerPublisher(t)
 		key, err := keyRepo.GetByKeyID(org.ID, keyID)
@@ -617,7 +617,7 @@ func TestPublishProviderPlatform(t *testing.T) {
 
 	t.Run("duplicate_leaves_publication_unchanged", func(t *testing.T) {
 		otherKeyID, otherSign := registerPublisher(t)
-		otherBinary := []byte("different binary for the same platform and version")
+		otherBinary := providerArchive("different binary for the same platform and version")
 		otherShasums := fmt.Appendf(nil, "%x  %s\n", sha256.Sum256(otherBinary), binaryName)
 		w := serve(makeRequest(t, "amd64", binaryName, otherKeyID, "6.0", otherBinary, otherShasums, otherSign(otherShasums, false)))
 
@@ -649,7 +649,7 @@ func TestPublishProviderPlatform(t *testing.T) {
 	})
 	t.Run("replacement_checksums_must_cover_existing_platforms", func(t *testing.T) {
 		const filename = "terraform-provider-test_1.0.0_linux_arm64.zip"
-		content := []byte("arm64 provider binary")
+		content := providerArchive("arm64 provider binary")
 		newChecksum := fmt.Appendf(nil, "%x  %s\n", sha256.Sum256(content), filename)
 		for _, tc := range []struct {
 			name, existing string
@@ -678,12 +678,22 @@ func TestPublishProviderPlatform(t *testing.T) {
 			})
 		}
 	})
+	t.Run("a_file_that_is_no_archive_is_refused", func(t *testing.T) {
+		plain := []byte("the bare executable")
+		filename := strings.Replace(binaryName, "amd64", "riscv64", 1)
+		sums := fmt.Appendf(bytes.Clone(shasums), "%x  %s\n", sha256.Sum256(plain), filename)
+		w := serve(makeRequest(t, "riscv64", filename, keyID, "5.0", plain, sums, sign(sums, false)))
+		if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), "must be the zip archive") {
+			t.Errorf("publishing a file that is no zip = %d %s, want 422 for file", w.Code, w.Body)
+		}
+	})
 	t.Run("validation_identifies_the_shared_input", func(t *testing.T) {
 		for _, tc := range []struct {
 			field, version, keyID string
 			signature             []byte
 		}{
 			{field: "version", version: "invalid", keyID: keyID, signature: sig},
+			{field: "version", version: "vv1.0.0", keyID: keyID, signature: sig},
 			{field: "key_id", version: "1.0.0", signature: sig},
 			{field: "key_id", version: "1.0.0", keyID: "unknown", signature: sig},
 			{field: "shasums_sig", version: "1.0.0", keyID: keyID, signature: sign(append(bytes.Clone(shasums), '\n'), false)},
@@ -709,7 +719,7 @@ func TestPublishProviderPlatform(t *testing.T) {
 			req                        *http.Request
 		}
 		newUpload := func(text string) upload {
-			content := []byte(text)
+			content := providerArchive(text)
 			checksums := fmt.Appendf(bytes.Clone(shasums), "%x  %s\n", sha256.Sum256(content), filename)
 			signature := replacementSign(checksums, false)
 			return upload{

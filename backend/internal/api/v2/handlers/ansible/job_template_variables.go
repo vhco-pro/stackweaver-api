@@ -62,7 +62,7 @@ func (h *JobTemplateVariableHandlerV2) SetRepositories(orgRepo *repository.Organ
 func (h *JobTemplateVariableHandlerV2) authorizeTemplate(c *gin.Context, templateID uuid.UUID, write bool) (*models.AnsibleJobTemplate, bool) {
 	template, err := h.templateRepo.GetByID(templateID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Job template not found")
+		jsonapi.WriteLookupError(c, err, "Job template not found")
 		return nil, false
 	}
 	user, err := h.authService.GetUserFromContext(c)
@@ -316,7 +316,11 @@ func (h *JobTemplateVariableHandlerV2) Create(c *gin.Context) {
 // which variable ids exist. It writes the answer itself and reports false when there is none.
 func (h *JobTemplateVariableHandlerV2) templateVariable(c *gin.Context, templateID uuid.UUID, variableID string) (*models.AnsibleJobTemplateVariable, bool) {
 	variable, err := h.templateVariableRepo.GetByID(variableID)
-	if err != nil || variable.JobTemplateID != templateID {
+	if err != nil {
+		jsonapi.WriteLookupError(c, err, "Variable not found")
+		return nil, false
+	}
+	if variable.JobTemplateID != templateID {
 		jsonapi.WriteError(c, http.StatusNotFound, jsonapi.TitleNotFound, "Variable not found")
 		return nil, false
 	}

@@ -231,6 +231,15 @@ func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runner
 		if err := cloneInto(); err != nil {
 			return err
 		}
+		if arts.Clone.Branch != "" && arts.Clone.Commit == "" {
+			var err error
+			if manifest.FromTag, err = cl.onNoBranch(ctx, repo); err != nil {
+				return err
+			}
+			if manifest.FromTag {
+				_, _ = fmt.Fprintf(out, "%s is a tag\n", arts.Clone.Branch)
+			}
+		}
 		// The subject and author only describe the commit: a capture without them still runs.
 		if subject, author, err := describeCommit(ctx, repo, cl.gitEnv(), mask); err != nil {
 			_, _ = fmt.Fprintf(out, "%v\n", err)
@@ -289,34 +298,39 @@ func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runner
 		if err := cloneInto(); err != nil {
 			return err
 		}
-		file, err := inventoryFile(repo, arts.InventoryPath)
+		files, err := inventoryFiles(repo, arts.InventoryPath, out)
 		if err != nil {
 			return err
 		}
 		if manifest.LFSPointerCount, err = inventoryPointers(ctx, repo, arts.InventoryPath); err != nil {
 			return err
 		}
+		if err := refusePointers(files); err != nil {
+			return err
+		}
 		reportLFSPointers(out, manifest.LFSPointerCount)
 		result.Manifest = &manifest
+		for _, f := range files {
+			mask.AddInventory(string(f.content))
+		}
 		if arts.Inventory != nil {
-			credentials, err := credentialEnv(ctx, cl, arts, repo, file, secrets, mask)
+			credentials, err := credentialEnv(ctx, cl, arts, repo, files, secrets)
 			if err != nil {
 				return err
 			}
 			isolated := append(ansible.IsolatedEnv(), own...)
-			return parseInventoryFile(ctx, arts, file, InventoryCommandEnv(isolated, credentials), out, result)
+			return parseInventoryFiles(ctx, arts, files, InventoryCommandEnv(isolated, credentials), out, result)
 		}
-		content, err := os.ReadFile(file) //nolint:gosec // G304: a file of this work item's own clone
-		if err != nil {
-			return fmt.Errorf("reading the inventory file: %w", err)
-		}
-		mask.AddInventory(string(content))
 		// Azure Workload Identity reads the subscription from the environment.
 		var credentials []string
-		if sub := azureSubscription(file, arts.AzureBindingSubscriptionID, arts.AzureSubscriptionID); sub != "" {
+		sub, err := azureSubscription(files, arts.AzureBindingSubscriptionID, arts.AzureSubscriptionID)
+		if err != nil {
+			return err
+		}
+		if sub != "" {
 			credentials = append(credentials, "AZURE_SUBSCRIPTION_ID="+sub)
 		}
-		return parseInventoryFile(ctx, arts, file, InventoryCommandEnv(env, credentials), out, result)
+		return parseInventoryFiles(ctx, arts, files, InventoryCommandEnv(env, credentials), out, result)
 	case models.WorkItemConstructedRebuild, models.WorkItemDynamicSourceSync:
 		if arts.Inventory == nil {
 			return errors.New("the work item carries no inventory command")
@@ -334,10 +348,15 @@ func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runner
 	return fmt.Errorf("work item kind %q is not supported", arts.Kind)
 }
 
-// parseInventoryFile runs ansible-inventory on the repository's inventory file.
-func parseInventoryFile(ctx context.Context, arts *runnercontract.WorkItemArtifacts, file string, env []string, out io.Writer, result *runnercontract.WorkResult) error {
-	_, _ = fmt.Fprintf(out, "Parsing %s @ %s\n$ ansible-inventory -i %s --list --export\n\n", arts.InventoryPath, result.Commit, arts.InventoryPath)
-	return inventory(ctx, []string{"-i", file, "--list", "--export"}, env, out, result)
+// parseInventoryFiles runs ansible-inventory on the repository's inventory files, each given by name.
+func parseInventoryFiles(ctx context.Context, arts *runnercontract.WorkItemArtifacts, files []sourceFile, env []string, out io.Writer, result *runnercontract.WorkResult) error {
+	var args, shown []string
+	for _, f := range files {
+		args = append(args, "-i", f.path)
+		shown = append(shown, "-i "+f.name)
+	}
+	_, _ = fmt.Fprintf(out, "Parsing %s @ %s\n$ ansible-inventory %s --list --export\n\n", arts.InventoryPath, result.Commit, strings.Join(shown, " "))
+	return inventory(ctx, append(args, "--list", "--export"), env, out, result)
 }
 
 // inventory runs ansible-inventory and records its output and diagnostics in result.
@@ -391,41 +410,6 @@ func within(dir, rel string) (string, error) {
 	return path, nil
 }
 
-// inventoryFile is the path of the inventory file rel in the clone repo. ansible-inventory follows
-// links, in the file's own path and in the group_vars and host_vars it reads beside it, so a clone
-// with a link that leaves the repository is refused, as is anything but a regular file and a script.
-func inventoryFile(repo, rel string) (string, error) {
-	file, err := within(repo, rel)
-	if err != nil {
-		return "", err
-	}
-	if r, err := filepath.Rel(repo, file); err != nil || r == ".git" || strings.HasPrefix(r, ".git"+string(filepath.Separator)) {
-		return "", fmt.Errorf("refusing the inventory path %q: .git holds no inventory", rel)
-	}
-	if err := refuseOutsideLinks(repo); err != nil {
-		return "", err
-	}
-	info, err := os.Stat(file)
-	if err != nil {
-		return "", fmt.Errorf("inventory file not found at path: %s", rel)
-	}
-	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("the inventory path %s is not a regular file", rel)
-	}
-	if info.Mode()&0o111 != 0 {
-		f, err := os.Open(file) //nolint:gosec // G304: a file of this work item's own clone
-		if err != nil {
-			return "", fmt.Errorf("reading the inventory file: %w", err)
-		}
-		defer func() { _ = f.Close() }()
-		start := make([]byte, 2)
-		if n, _ := io.ReadFull(f, start); n == 2 && string(start) == "#!" {
-			return "", fmt.Errorf("the inventory file %s is a script, which a sync does not run; commit a static inventory or a plugin configuration", rel)
-		}
-	}
-	return file, nil
-}
-
 // refuseOutsideLinks fails when a symbolic link of the clone repo leads outside it, or into its .git.
 func refuseOutsideLinks(repo string) error {
 	root, err := os.OpenRoot(repo)
@@ -468,30 +452,66 @@ func branchOf(src *runnercontract.CloneSource) string {
 	return src.Branch
 }
 
-// azureSubscription is the subscription an inventory file is read in: the subscription_id it names,
-// else the binding's when it authenticates as the pod, whose identity the binding is, else the
-// organization's.
-func azureSubscription(path, binding, organization string) string {
-	var doc map[string]any
-	if data, err := os.ReadFile(path); err == nil { //nolint:gosec // G304: a file of this work item's own clone
-		if yaml.Unmarshal(data, &doc) != nil {
-			doc = nil
+// azureSubscription is the value of the one variable that the inventory files are read with. A file that
+// configures azure_rm and names a subscription_id does not need it, as the plugin takes the file's own.
+// The others have to agree on one.
+func azureSubscription(files []sourceFile, binding, organization string) (string, error) {
+	if len(files) == 1 {
+		subscription, _ := fileSubscription(files[0], binding, organization)
+		return subscription, nil
+	}
+	var first *sourceFile
+	var subscription string
+	for i, f := range files {
+		var settings map[string]any
+		if yamlName(f.name) && bytes.Contains(f.content, []byte("azure_rm")) && yaml.Unmarshal(f.content, &settings) != nil {
+			// Ansible reads some files that this reader refuses, such as one with a setting given twice.
+			return "", fmt.Errorf("the Azure subscription of the inventory file %s cannot be told: write each setting once, in a YAML mapping", f.name)
+		}
+		value, needed := fileSubscription(f, binding, organization)
+		switch {
+		case !needed:
+		case first == nil:
+			first, subscription = &files[i], value
+		case value != subscription:
+			return "", fmt.Errorf("the inventory files %s and %s would be read in different Azure subscriptions; set subscription_id in both", first.name, f.name)
 		}
 	}
+	return subscription, nil
+}
+
+// fileSubscription is the subscription an inventory file is read in: the subscription_id it names,
+// else the binding's when it authenticates as the pod, whose identity the binding is, else the
+// organization's. needed tells whether the file configures azure_rm and leaves it to the variable.
+func fileSubscription(f sourceFile, binding, organization string) (subscription string, needed bool) {
+	var doc map[string]any
+	if yaml.Unmarshal(f.content, &doc) != nil {
+		doc = nil
+	}
+	needed = isAzureRM(doc)
 	if v, ok := doc["subscription_id"].(string); ok && strings.TrimSpace(v) != "" {
-		return strings.TrimSpace(v)
+		return strings.TrimSpace(v), false
 	}
 	if binding != "" && asPodIdentity(doc) {
-		return binding
+		return binding, needed
 	}
-	return strings.TrimSpace(organization)
+	return strings.TrimSpace(organization), needed
+}
+
+// yamlName reports whether Ansible looks for a plugin in a file of that name.
+func yamlName(name string) bool {
+	return strings.HasSuffix(name, ".yml") || strings.HasSuffix(name, ".yaml")
+}
+
+func isAzureRM(doc map[string]any) bool {
+	return doc["plugin"] == "azure_rm" || doc["plugin"] == "azure.azcollection.azure_rm"
 }
 
 // asPodIdentity reports whether doc configures the azure_rm inventory plugin to authenticate with what
 // the pod's environment holds, as the plugin decides it: when told to, or by default when the file
 // names no profile, client or user of its own.
 func asPodIdentity(doc map[string]any) bool {
-	if plugin := doc["plugin"]; plugin != "azure_rm" && plugin != "azure.azcollection.azure_rm" {
+	if !isAzureRM(doc) {
 		return false
 	}
 	switch doc["auth_source"] {

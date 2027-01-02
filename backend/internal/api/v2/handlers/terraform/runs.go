@@ -862,7 +862,7 @@ func (h *RunHandlerV2) createRun(c *gin.Context, req *CreateRunRequestV2, userID
 	// Verify workspace exists and get it
 	workspace, err := h.workspaceRepo.GetByID(workspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 
@@ -988,6 +988,11 @@ func (h *RunHandlerV2) createRun(c *gin.Context, req *CreateRunRequestV2, userID
 		}
 		if cv.Provisional && !savePlan {
 			writeSavePlanRefusal(c, "The configuration version is provisional. Until its saved plan is applied, only a run with save-plan can use it.")
+			return
+		}
+		if cv.Status == models.ConfigurationVersionStatusErrored {
+			jsonapi.WriteError(c, http.StatusUnprocessableEntity, "Unprocessable Entity",
+				"The configuration version failed, so a run cannot use it. Create a run with a new configuration version.")
 			return
 		}
 		speculative = cv.Speculative
@@ -1248,19 +1253,15 @@ func (h *RunHandlerV2) authorizeRunUsing(c *gin.Context, runID, level, missing s
 	}
 	run, err := load(runID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Run not found")
+		jsonapi.WriteLookupError(c, err, "Run not found")
 		return nil, false
 	}
 	workspace, err := h.workspaceRepo.GetByID(run.WorkspaceID)
 	if err != nil {
-		switch {
-		case level == "read":
-			jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
-		case errors.Is(err, gorm.ErrRecordNotFound):
-			jsonapi.WriteError(c, http.StatusNotFound, "Not Found", missing)
-		default:
-			apierror.Internal(c, "Checking run permissions", err)
+		if level == "read" {
+			missing = "Workspace not found"
 		}
+		jsonapi.WriteLookupError(c, err, missing)
 		return nil, false
 	}
 	ctx := c.Request.Context()
@@ -1421,13 +1422,13 @@ func (h *RunHandlerV2) GetOutputs(c *gin.Context) {
 
 	run, err := h.runRepo.GetWorkspaceRun(c.Request.Context(), id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Run not found")
+		jsonapi.WriteLookupError(c, err, "Run not found")
 		return
 	}
 
 	workspace, err := h.workspaceRepo.GetByID(run.WorkspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 
@@ -2224,11 +2225,6 @@ func (h *RunHandlerV2) Apply(c *gin.Context) {
 	if !ok {
 		return
 	}
-	workspace, err := h.workspaceRepo.GetByID(planRun.WorkspaceID)
-	if err != nil {
-		jsonapi.WriteError(c, http.StatusInternalServerError, "Internal Server Error", "Failed to retrieve workspace")
-		return
-	}
 
 	// A run on a speculative configuration version is plan-only whatever its stored operation
 	// (repository.LifecycleOperation): a speculative destroy keeps its destroy operation only so
@@ -2250,13 +2246,17 @@ func (h *RunHandlerV2) Apply(c *gin.Context) {
 		// its own (#933, decision 16): it goes back to its apply phase, unclaimed, and its saved plan
 		// is applied as a new attempt, unless the state moved since the plan was made.
 		lostApply := planRun.Status == models.RunStatusErrored && planRun.ErrorMessage == repository.LostDuringApply
-		// No apply starts on a locked workspace, and the run keeps waiting for its confirmation. A lock
-		// taken after this check still holds the apply back when a launcher claims it.
-		if workspace.Locked && (lostApply || runIsConfirmable(planRun)) {
-			jsonapi.WriteError(c, http.StatusConflict, "Conflict", "Workspace is locked. Unlock the workspace to apply this run.")
-			return
-		}
+		const lockedDetail = "Workspace is locked. Unlock the workspace to apply this run."
 		if lostApply {
+			workspace, err := h.workspaceRepo.GetByID(planRun.WorkspaceID)
+			if err != nil {
+				apierror.Internal(c, "Retrieving workspace", err)
+				return
+			}
+			if workspace.Locked {
+				jsonapi.WriteError(c, http.StatusConflict, "Conflict", lockedDetail)
+				return
+			}
 			ok, err := h.runRepo.WithContext(c.Request.Context()).RequeueLostApply(planRun.ID)
 			var blocker *repository.WorkspaceRunBlocker
 			if errors.As(err, &blocker) {
@@ -2329,6 +2329,10 @@ func (h *RunHandlerV2) Apply(c *gin.Context) {
 			fields,
 		)
 		if err != nil {
+			if errors.Is(err, repository.ErrWorkspaceLockedForApply) {
+				jsonapi.WriteError(c, http.StatusConflict, "Conflict", lockedDetail)
+				return
+			}
 			var blocker *repository.WorkspaceRunBlocker
 			if errors.As(err, &blocker) {
 				writeRunBlocked(c, blocker)
@@ -2388,7 +2392,7 @@ func (h *RunHandlerV2) ListByWorkspace(c *gin.Context) {
 	}
 	workspace, err := h.workspaceRepo.GetByID(workspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 	allowed, err := h.rbacService.CheckRunPermission(c.Request.Context(), user.ID, workspace.ID, workspace.ProjectID, "read")
@@ -2608,7 +2612,7 @@ func (h *RunHandlerV2) authorizeOrgRunList(c *gin.Context) (org *models.Organiza
 	}
 	org, err = h.orgRepo.GetByName(c.Param("name"))
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return nil, readable, false, false
 	}
 	ctx := c.Request.Context()

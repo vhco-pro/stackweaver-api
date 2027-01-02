@@ -159,7 +159,7 @@ func (h *ScheduleHandler) UpcomingRuns(c *gin.Context) {
 	}
 	schedule, err := h.schedulerService.GetSchedule(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Schedule not found")
+		jsonapi.WriteLookupError(c, err, "Schedule not found")
 		return
 	}
 	if !h.canReadOrg(c, schedule.OrganizationID, "You do not have permission to view this schedule", "Schedule not found") {
@@ -280,7 +280,7 @@ func optionalPreviewTime(c *gin.Context, name, raw string) (*time.Time, bool) {
 func (h *ScheduleHandler) readableOrg(c *gin.Context, forbidden string) (*models.Organization, bool) {
 	org, err := h.orgRepo.GetByName(c.Param("name"))
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return nil, false
 	}
 	if !h.canReadOrg(c, org.ID, forbidden, "Organization not found") {

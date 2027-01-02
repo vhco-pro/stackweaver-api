@@ -17,6 +17,7 @@ import (
 	"github.com/go-jose/go-jose/v4"
 	"github.com/michielvha/logger"
 	"github.com/michielvha/stackweaver/backend/internal/services/failure"
+	"golang.org/x/sync/singleflight"
 )
 
 // backchannelLogoutEvent is the OIDC-registered event URI that must appear in
@@ -33,6 +34,19 @@ const logoutTokenMaxAge = 5 * time.Minute
 // Too short and we hammer Zitadel on every backchannel call; too long and
 // rotated keys take forever to pick up. 10 min matches common defaults.
 const jwksTTL = 10 * time.Minute
+
+// keyRefreshWait is how long after one forced refresh of the keys the next may begin. A token that
+// names an unknown key meanwhile is answered with "try again", so a new key is used late and not lost.
+const keyRefreshWait = 5 * time.Second
+
+// jwksFetchTimeout bounds one fetch of the keys, which several requests can wait for.
+const jwksFetchTimeout = 10 * time.Second
+
+// signingKeySet is one answer of Zitadel's key endpoint. It is not changed after it was stored.
+type signingKeySet struct {
+	keys   []jose.JSONWebKey
+	expiry time.Time
+}
 
 // seenJTITTL is how long a successfully-verified backchannel logout_token
 // is remembered for replay detection. Round 25 Wave 5 (item 18 / R25a #2):
@@ -78,9 +92,10 @@ type backchannelVerifier struct {
 	// the BFF client, whose sessions Zitadel ends and reports here.
 	alsoAccepted []string
 
-	mu         sync.RWMutex
-	keys       []jose.JSONWebKey
-	keysExpiry time.Time
+	mu          sync.RWMutex
+	keys        *signingKeySet // nil until the first fetch
+	refreshedAt time.Time      // when the last forced refresh began
+	flight      singleflight.Group
 
 	// seenJTIs is the LRU-bounded jti dedup cache. Round 25 Wave 5
 	// (item 18 / R25a #2): a captured valid logout_token can be
@@ -394,47 +409,33 @@ func parseAudienceClaim(raw json.RawMessage) ([]string, error) {
 	return nil, failure.New("audience is neither string nor array of strings")
 }
 
-// verifySignature returns the JWS payload if and only if the signature is
-// valid under one of Zitadel's currently published JWKS keys.
+// verifySignature returns the payload of a token that one of Zitadel's keys signed.
 //
-// Round 25 hardening (item 17 / R25a #1): on signature failure, if the
-// JWS's `kid` header references a key not in our cached JWKS, force one
-// JWKS refresh and retry exactly once. Without this, a Zitadel key
-// rotation triggers up to a `jwksTTL` window (10 min) of failed
-// verifications until the cache expires naturally. The single-retry
-// guard + kid-not-cached gate together prevent an attacker posting
-// garbage tokens from farming JWKS refreshes - a token whose kid IS
-// in the cache and still fails verify is a real bad signature, not a
-// rotation, so we don't refresh on it.
+// A token that names a key the list does not hold is checked again against a newer list, because
+// Zitadel can have changed its keys since. One that names a held key and does not verify is simply
+// wrong and causes no fetch.
 func (b *backchannelVerifier) verifySignature(ctx context.Context, jws *jose.JSONWebSignature) ([]byte, error) {
-	payload, lastErr, err := b.tryVerify(ctx, jws, false)
+	set, err := b.getKeys(ctx)
 	if err != nil {
-		return nil, err
+		return nil, &keysUnavailableError{cause: failure.Wrap("fetch JWKS", err)}
 	}
-	if payload != nil {
-		return payload, nil
-	}
-
-	// First pass failed. Decide whether to force-refresh.
-	if !b.kidUnknown(jws) {
-		if lastErr != nil {
-			return nil, failure.Wrap("signature invalid", lastErr)
+	for asked := false; ; {
+		payload, verifyErr := set.verify(jws)
+		if payload != nil {
+			return payload, nil
 		}
-		return nil, failure.New("no usable JWKS keys")
+		// A list this request asked for itself, after the token arrived, holds every key that can
+		// have signed it.
+		if asked || set.holds(jws) {
+			if verifyErr != nil {
+				return nil, failure.Wrap("signature invalid", verifyErr)
+			}
+			return nil, failure.New("no usable JWKS keys")
+		}
+		if set, asked, err = b.newerKeys(ctx, set); err != nil {
+			return nil, &keysUnavailableError{cause: failure.Wrap("refresh JWKS", err)}
+		}
 	}
-
-	logger.Infof("backchannelVerifier: kid not in cached JWKS - forcing one refresh and retrying")
-	payload, lastErr, err = b.tryVerify(ctx, jws, true)
-	if err != nil {
-		return nil, err
-	}
-	if payload != nil {
-		return payload, nil
-	}
-	if lastErr != nil {
-		return nil, failure.Wrap("signature invalid (post-refresh)", lastErr)
-	}
-	return nil, failure.New("no usable JWKS keys (post-refresh)")
 }
 
 // keysUnavailableError says that Zitadel's signing keys could not be read, so that nobody knows whether a
@@ -444,81 +445,96 @@ type keysUnavailableError struct{ cause error }
 func (e *keysUnavailableError) Error() string { return failure.Class(e.cause) }
 func (e *keysUnavailableError) Unwrap() error { return e.cause }
 
-// tryVerify runs one verification pass. `forceRefresh=true` bypasses
-// the JWKS TTL cache and re-fetches from Zitadel. Returns (payload,
-// lastVerifyErr, fetchErr) - `payload != nil` means success; both nil
-// means "no key matched, no verify error captured" (empty JWKS edge).
-func (b *backchannelVerifier) tryVerify(ctx context.Context, jws *jose.JSONWebSignature, forceRefresh bool) ([]byte, error, error) {
-	keys, err := b.getKeys(ctx, forceRefresh)
-	if err != nil {
-		return nil, nil, &keysUnavailableError{cause: failure.Wrap("fetch JWKS", err)}
-	}
-	var lastErr error
-	for _, key := range keys {
+// verify returns the payload when one of the keys signed the token, and otherwise the last error,
+// which is nil for a list without a usable key.
+func (s *signingKeySet) verify(jws *jose.JSONWebSignature) (payload []byte, err error) {
+	for _, key := range s.keys {
 		if key.Key == nil {
 			continue
 		}
-		if payload, vErr := jws.Verify(key.Key); vErr == nil {
-			return payload, nil, nil
-		} else {
-			lastErr = vErr
+		if payload, err = jws.Verify(key.Key); err == nil {
+			return payload, nil
 		}
 	}
-	return nil, lastErr, nil
+	return nil, err
 }
 
-// kidUnknown reports whether the JWS references a kid that is NOT in
-// the currently cached JWKS. Returns true when the kid header is empty
-// (we treat unknown-kid and missing-kid the same - both warrant a
-// refresh attempt). Read-only on the cache; safe to call after
-// tryVerify failed.
+// holds reports whether the list has the key the token names. A token that names none counts as one
+// with an unknown key.
 //
-// Reads the kid from the PROTECTED header - go-jose's `Signature.Header`
-// is the merged (protected + unprotected) view and is documented as
-// "may or may not have been signed and in general should not be
-// trusted." For OIDC backchannel logout JWTs (compact serialization)
-// the kid is always in the protected header per JWS spec, so falling
-// through `Protected.KeyID` is correct AND safer than the merged view.
-func (b *backchannelVerifier) kidUnknown(jws *jose.JSONWebSignature) bool {
+// The key id comes from the protected header, which the signature covers, and only when it has none
+// from the merged view.
+func (s *signingKeySet) holds(jws *jose.JSONWebSignature) bool {
 	if len(jws.Signatures) == 0 {
-		return true
+		return false
 	}
 	kid := jws.Signatures[0].Protected.KeyID
 	if kid == "" {
-		// Defense in depth: fall through to the merged header in case
-		// a future Zitadel change moves kid to the unprotected header.
-		// Worst case is we attempt a refresh on a token that doesn't
-		// warrant one - bounded by the single-retry guard.
 		kid = jws.Signatures[0].Header.KeyID
 	}
-	if kid == "" {
-		return true
-	}
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	for _, k := range b.keys {
-		if k.KeyID == kid {
-			return false
-		}
-	}
-	return true
+	return kid != "" && slices.ContainsFunc(s.keys, func(k jose.JSONWebKey) bool { return k.KeyID == kid })
 }
 
-// getKeys returns the cached JWKS or re-fetches from Zitadel if stale.
-// `forceRefresh=true` bypasses the TTL check (Round 25 item 17 /
-// R25a #1 - used by tryVerify to recover from a Zitadel key rotation
-// that happened before the natural cache expiry).
-func (b *backchannelVerifier) getKeys(ctx context.Context, forceRefresh bool) ([]jose.JSONWebKey, error) {
-	if !forceRefresh {
-		b.mu.RLock()
-		if len(b.keys) > 0 && time.Now().Before(b.keysExpiry) {
-			keys := b.keys
-			b.mu.RUnlock()
-			return keys, nil
-		}
-		b.mu.RUnlock()
+// cachedKeys returns the stored list, or nil when there is none or it is too old.
+func (b *backchannelVerifier) cachedKeys() *signingKeySet {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.keys == nil || !time.Now().Before(b.keys.expiry) {
+		return nil
 	}
+	return b.keys
+}
 
+// getKeys returns the stored list, and fetches it when there is none. Requests that need it at the
+// same time share one fetch.
+func (b *backchannelVerifier) getKeys(ctx context.Context) (*signingKeySet, error) {
+	if set := b.cachedKeys(); set != nil {
+		return set, nil
+	}
+	set, err, _ := b.flight.Do("read", func() (any, error) {
+		if set := b.cachedKeys(); set != nil {
+			return set, nil
+		}
+		return b.fetchKeys(ctx)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return set.(*signingKeySet), nil
+}
+
+// newerKeys returns a newer list than the one a token was tried with: the stored one when another
+// request replaced it, or else one fetched now. asked is true when this very call fetched it. Within
+// keyRefreshWait of the last such fetch there is none, and the error says so.
+func (b *backchannelVerifier) newerKeys(ctx context.Context, tried *signingKeySet) (set *signingKeySet, asked bool, err error) {
+	shared, err, _ := b.flight.Do("refresh", func() (any, error) {
+		b.mu.Lock()
+		current, wait := b.keys, time.Since(b.refreshedAt) < keyRefreshWait
+		if current == tried && !wait {
+			b.refreshedAt = time.Now()
+		}
+		b.mu.Unlock()
+		if current != nil && current != tried {
+			return current, nil
+		}
+		if wait {
+			return nil, failure.New("the keys were refreshed a moment ago")
+		}
+		logger.Infof("backchannelVerifier: a token names an unknown key - refreshing the keys")
+		asked = true
+		return b.fetchKeys(ctx)
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return shared.(*signingKeySet), asked, nil
+}
+
+// fetchKeys reads the keys from Zitadel and stores them. It outlives the request that started it,
+// because others can be waiting for the same answer.
+func (b *backchannelVerifier) fetchKeys(ctx context.Context) (*signingKeySet, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), jwksFetchTimeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.jwksURL, nil)
 	if err != nil {
 		return nil, failure.Wrap("creating the request", err)
@@ -549,12 +565,12 @@ func (b *backchannelVerifier) getKeys(ctx context.Context, forceRefresh bool) ([
 		return nil, failure.New("empty JWKS")
 	}
 
+	set := &signingKeySet{keys: jwks.Keys, expiry: time.Now().Add(jwksTTL)}
 	b.mu.Lock()
-	b.keys = jwks.Keys
-	b.keysExpiry = time.Now().Add(jwksTTL)
+	b.keys = set
 	b.mu.Unlock()
 
-	return jwks.Keys, nil
+	return set, nil
 }
 
 // handleBackchannelLogout validates an incoming OIDC backchannel logout_token,

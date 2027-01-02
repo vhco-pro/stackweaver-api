@@ -57,7 +57,7 @@ func TestRunEmailVerify(t *testing.T) {
 				}
 			}
 			if route.scope == "team" {
-				verify(t, http.StatusOK, id, time.Second)
+				verify(t, http.StatusBadGateway, "email is not sent for team notifications", time.Second)
 				return
 			}
 			t.Run("missing relay", func(t *testing.T) {

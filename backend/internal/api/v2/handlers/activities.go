@@ -4,7 +4,9 @@ package handlers
 
 import (
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
@@ -49,30 +51,53 @@ func NewActivityHandlerV2(
 	}
 }
 
-// visibleActivity returns what the caller may read of orgID's activity: nil when it can read every
-// workspace and project there, else the workspaces and projects it can read, each judged as a
-// single read of it is.
-func (h *ActivityHandlerV2) visibleActivity(c *gin.Context, userID uuid.UUID, org *models.Organization) (visible *repository.AuditVisibility, err error) {
+// visibleActivity returns what the caller may read of orgID's activity: nil, which is everything, for
+// an owner of the organization, and otherwise what repository.AuditVisibility allows it, each workspace
+// and project judged as a single read of it is.
+func (h *ActivityHandlerV2) visibleActivity(c *gin.Context, userID, orgID uuid.UUID) (visible *repository.AuditVisibility, err error) {
 	ctx := c.Request.Context()
-	allWorkspaces, err := h.rbacService.CheckOrgReadWorkspaces(ctx, userID, org.ID)
-	if err != nil {
-		return nil, err
-	}
-	allProjects, err := h.rbacService.CheckOrgReadProjects(ctx, userID, org.ID)
-	if err != nil {
-		return nil, err
-	}
-	if allWorkspaces && allProjects {
-		return visible, nil
+	owner, err := h.rbacService.IsOrgOwner(ctx, userID, orgID)
+	if err != nil || owner {
+		return visible, err
 	}
 	v := &repository.AuditVisibility{}
-	if v.Workspaces, err = h.rbacService.WorkspaceReadScope(ctx, userID, org.ID, rbac.PermissionWorkspaceRead); err != nil {
+	if _, isBound := boundOrg(c); !isBound {
+		v.Own = &userID
+	}
+	if v.AllResources, err = h.readsEveryResource(c, userID, orgID); err != nil {
 		return nil, err
 	}
-	if v.Projects, err = h.rbacService.ProjectReadScope(ctx, userID, org.ID); err != nil {
+	if !v.AllResources {
+		if v.Workspaces, err = h.rbacService.WorkspaceReadScope(ctx, userID, orgID, rbac.PermissionWorkspaceRead); err != nil {
+			return nil, err
+		}
+		if v.Projects, err = h.rbacService.ProjectReadScope(ctx, userID, orgID); err != nil {
+			return nil, err
+		}
+	}
+	if v.Membership, err = h.rbacService.CheckOrgManageMembership(ctx, userID, orgID); err != nil || !v.Membership {
+		return v, err
+	}
+	allTeams, teams, err := h.rbacService.VisibleTeamIDs(ctx, userID, orgID)
+	if err != nil {
 		return nil, err
 	}
+	v.AllTeams, v.TeamIDs = allTeams, slices.Collect(maps.Keys(teams))
 	return v, nil
+}
+
+// readsEveryResource reports whether the caller reads every workspace and every project of orgID.
+func (h *ActivityHandlerV2) readsEveryResource(c *gin.Context, userID, orgID uuid.UUID) (bool, error) {
+	ctx := c.Request.Context()
+	workspaces, err := h.rbacService.CheckOrgReadWorkspaces(ctx, userID, orgID)
+	if err != nil {
+		return false, fmt.Errorf("checking the organization's workspace read: %w", err)
+	}
+	projects, err := h.rbacService.CheckOrgReadProjects(ctx, userID, orgID)
+	if err != nil {
+		return false, fmt.Errorf("checking the organization's project read: %w", err)
+	}
+	return workspaces && projects, nil
 }
 
 // requireOrgMembership writes a 403 and returns false when userID is not a member
@@ -88,7 +113,11 @@ func (h *ActivityHandlerV2) requireOrgMembership(c *gin.Context, userID, orgID u
 		return false
 	}
 	inOrg, err := rbac.UserInOrg(c.Request.Context(), h.orgRepo, userID, orgID)
-	if err != nil || !inOrg {
+	if err != nil {
+		apierror.Internal(c, "Could not check organization membership", err)
+		return false
+	}
+	if !inOrg {
 		if missing != "" {
 			jsonapi.WriteError(c, http.StatusNotFound, "Not Found", missing)
 			return false
@@ -139,16 +168,11 @@ func (h *ActivityHandlerV2) userTokenReach(c *gin.Context, userID uuid.UUID) ([]
 // the caller can read every workspace and every project of it, none otherwise. It is decided here,
 // never inferred from whether a visibility filter was set.
 func (h *ActivityHandlerV2) legacyScope(c *gin.Context, userID, orgID uuid.UUID) (repository.LegacyScope, error) {
-	ctx := c.Request.Context()
-	allWorkspaces, err := h.rbacService.CheckOrgReadWorkspaces(ctx, userID, orgID)
+	all, err := h.readsEveryResource(c, userID, orgID)
 	if err != nil {
-		return repository.LegacyScope{}, fmt.Errorf("checking the organization's workspace read: %w", err)
+		return repository.LegacyScope{}, err
 	}
-	allProjects, err := h.rbacService.CheckOrgReadProjects(ctx, userID, orgID)
-	if err != nil {
-		return repository.LegacyScope{}, fmt.Errorf("checking the organization's project read: %w", err)
-	}
-	if allWorkspaces && allProjects {
+	if all {
 		return repository.LegacyScope{OrganizationID: &orgID}, nil
 	}
 	return repository.LegacyScope{None: true}, nil
@@ -168,14 +192,13 @@ func (h *ActivityHandlerV2) scopeToBoundOrg(c *gin.Context, userID uuid.UUID, or
 	if !h.requireOrgMembership(c, userID, *orgID, "") {
 		return nil, nil, false
 	}
-	org, err := h.orgRepo.GetByID(*orgID)
-	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+	if _, err := h.orgRepo.GetByID(*orgID); err != nil {
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return nil, nil, false
 	}
-	visible, err := h.visibleActivity(c, userID, org)
+	visible, err := h.visibleActivity(c, userID, *orgID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusInternalServerError, "Internal Server Error", "Failed to check permissions")
+		apierror.Internal(c, "Could not check permissions", err)
 		return nil, nil, false
 	}
 	return orgID, visible, true
@@ -192,19 +215,13 @@ func (h *ActivityHandlerV2) ListActivities(c *gin.Context) {
 	// page[number] and page[size], as every other collection reads them (#858, D6).
 	page, pageSize := jsonapi.PageParams(c, 50, 100)
 
-	// Parse optional filters
-	var userID *uuid.UUID
-	if c.Query("user_id") != "" {
-		if id, err := uuid.Parse(c.Query("user_id")); err == nil {
-			userID = &id
-		}
+	userID, ok := jsonapi.OptionalUUIDFilter(c, "user_id", c.Query("user_id"))
+	if !ok {
+		return
 	}
-
-	var orgID *uuid.UUID
-	if c.Query("organization_id") != "" {
-		if id, err := uuid.Parse(c.Query("organization_id")); err == nil {
-			orgID = &id
-		}
+	orgID, ok := jsonapi.OptionalUUIDFilter(c, "organization_id", c.Query("organization_id"))
+	if !ok {
+		return
 	}
 
 	var workspaceID *string
@@ -229,57 +246,68 @@ func (h *ActivityHandlerV2) ListActivities(c *gin.Context) {
 	if workspaceID != nil {
 		workspace, err := h.workspaceRepo.GetByID(*workspaceID)
 		if err != nil {
-			jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+			jsonapi.WriteLookupError(c, err, "Workspace not found")
 			return
 		}
 		project, err := h.projectRepo.GetByID(workspace.ProjectID)
 		if err != nil {
-			jsonapi.WriteError(c, http.StatusInternalServerError, "Internal Server Error", "Failed to resolve workspace organization")
+			apierror.Internal(c, "Could not resolve workspace organization", err)
 			return
 		}
 		if !h.requireOrgMembership(c, user.ID, project.OrganizationID, "Workspace not found") {
 			return
 		}
 		canRead, err := h.rbacService.CheckWorkspacePermission(c.Request.Context(), user.ID, workspace.ID, rbac.PermissionWorkspaceRead, workspace.ProjectID)
-		if err != nil || !canRead {
+		if err != nil {
+			apierror.Internal(c, "Could not check workspace permissions", err)
+			return
+		}
+		if !canRead {
 			jsonapi.WriteError(c, http.StatusForbidden, "Forbidden", "You do not have permission to read this workspace")
 			return
 		}
 		workspaceOrg = &project.OrganizationID
 		legacyOrg = workspaceOrg
 	}
-	// An organization's activity names its workspaces and projects, so its feed holds only the
-	// rows about ones the caller can read.
+	// An organization's activity names its workspaces, projects, teams and credentials, so a read of it
+	// holds only what the caller may know.
 	var visible *repository.AuditVisibility
 	if orgID != nil {
 		if !h.requireOrgMembership(c, user.ID, *orgID, "") {
 			return
 		}
-		org, err := h.orgRepo.GetByID(*orgID)
-		if err != nil {
-			jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		if _, err := h.orgRepo.GetByID(*orgID); err != nil {
+			jsonapi.WriteLookupError(c, err, "Organization not found")
 			return
 		}
-		if visible, err = h.visibleActivity(c, user.ID, org); err != nil {
-			jsonapi.WriteError(c, http.StatusInternalServerError, "Internal Server Error", "Failed to check permissions")
+		if visible, err = h.visibleActivity(c, user.ID, *orgID); err != nil {
+			apierror.Internal(c, "Could not check permissions", err)
 			return
 		}
 		if legacyOrg != nil && *legacyOrg != *orgID {
 			legacyConflict = true
 		}
 		legacyOrg = orgID
+	} else if workspaceOrg != nil {
+		if visible, err = h.visibleActivity(c, user.ID, *workspaceOrg); err != nil {
+			jsonapi.WriteError(c, http.StatusInternalServerError, "Internal Server Error", "Failed to check permissions")
+			return
+		}
 	}
 	// With no authorized org/workspace scope, a caller may only see their own
 	// rows - this both preserves the "my activities" default and prevents a bare
 	// user_id filter from reading another user's activity.
+	// An organization-bound key reads its maker's rows in its organization, as far as the key may.
+	var own *uuid.UUID
 	if orgID == nil && workspaceID == nil {
-		userID = &user.ID
-		var ok bool
-		if orgID, visible, ok = h.scopeToBoundOrg(c, user.ID, nil); !ok {
-			return
-		}
 		if _, isBound := boundOrg(c); isBound {
+			userID = &user.ID
+			if orgID, visible, ok = h.scopeToBoundOrg(c, user.ID, nil); !ok {
+				return
+			}
 			legacyOrg = orgID
+		} else {
+			userID, own = nil, &user.ID
 		}
 	}
 
@@ -309,6 +337,7 @@ func (h *ActivityHandlerV2) ListActivities(c *gin.Context) {
 		RestrictOrganizations: restricted,
 		OrganizationIDs:       reach,
 		UserID:                userID,
+		Own:                   own,
 		OrganizationID:        orgID,
 		WorkspaceID:           workspaceID,
 		Visible:               visible,
@@ -318,43 +347,14 @@ func (h *ActivityHandlerV2) ListActivities(c *gin.Context) {
 
 	activities, total, err := h.activityService.GetActivities(c.Request.Context(), filters, pageSize, jsonapi.Offset(page, pageSize))
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusInternalServerError, "Internal Server Error", err.Error())
+		apierror.Internal(c, "Could not read activities", err)
 		return
 	}
 
-	// Format response
-	activitiesData := make([]jsonapi.Resource[ActivityAttributes], len(activities))
-	for i, act := range activities {
-		attrs := ActivityAttributes{
-			Action:       act.Action,
-			ResourceType: act.ResourceType,
-			Details:      act.Details,
-			CreatedAt:    jsonapi.FormatTime(act.CreatedAt),
-			PreChain:     act.PreChain,
-		}
-
-		// Convert UUID pointers to strings (or omit if nil)
-		if act.ResourceID != nil {
-			attrs.ResourceID = renderResourceID(*act.ResourceID)
-		}
-		if act.UserID != nil {
-			attrs.UserID = act.UserID.String()
-		}
-		if act.OrganizationID != nil {
-			attrs.OrganizationID = act.OrganizationID.String()
-		}
-		if act.ProjectID != nil {
-			attrs.ProjectID = act.ProjectID.String()
-		}
-		if act.WorkspaceID != nil {
-			attrs.WorkspaceID = act.WorkspaceID.String()
-		}
-
-		activitiesData[i] = jsonapi.Resource[ActivityAttributes]{
-			ID:         act.ID.String(),
-			Type:       "activity",
-			Attributes: attrs,
-		}
+	activitiesData, err := h.activityResources(c, user, orgID, visible, activities)
+	if err != nil {
+		apierror.Internal(c, "Failed to read who acted", err)
+		return
 	}
 
 	jsonapi.WriteDocumentMeta(c, http.StatusOK, activitiesData, jsonapi.NewPaginationMeta(page, pageSize, total))
@@ -377,27 +377,28 @@ func (h *ActivityHandlerV2) GetRecentActivities(c *gin.Context) {
 		limit = 10
 	}
 
-	var orgID *uuid.UUID
-	if c.Query("organization_id") != "" {
-		if id, err := uuid.Parse(c.Query("organization_id")); err == nil {
-			orgID = &id
-		}
+	orgID, ok := jsonapi.OptionalUUIDFilter(c, "organization_id", c.Query("organization_id"))
+	if !ok {
+		return
 	}
 
 	// Recent activity is the caller's own rows. An organization-bound key reads only those in its
 	// organization, as visible to it, and a user-bound key only those in organizations it may reach.
 	var activities []repository.ActivityRow
 	var total int64
+	var namedIn *uuid.UUID // the organization whose people the caller's rights may name, when the read has one
+	var visible *repository.AuditVisibility
 	reach, restricted, err := h.userTokenReach(c, user.ID)
 	if err != nil {
 		apierror.Internal(c, "Failed to check permissions", err)
 		return
 	}
 	if _, isBound := boundOrg(c); isBound {
-		scoped, visible, ok := h.scopeToBoundOrg(c, user.ID, orgID)
+		scoped, scopedVisible, ok := h.scopeToBoundOrg(c, user.ID, orgID)
 		if !ok {
 			return
 		}
+		namedIn, visible = scoped, scopedVisible
 		legacy, scopeErr := h.legacyScope(c, user.ID, *scoped)
 		if scopeErr != nil {
 			apierror.Internal(c, "Failed to check permissions", scopeErr)
@@ -408,47 +409,19 @@ func (h *ActivityHandlerV2) GetRecentActivities(c *gin.Context) {
 		if orgID != nil && !h.requireOrgMembership(c, user.ID, *orgID, "") {
 			return
 		}
-		activities, total, err = h.activityService.GetActivities(c.Request.Context(), repository.AuditLogFilters{UserID: &user.ID, OrganizationID: orgID, RestrictOrganizations: true, OrganizationIDs: reach}, limit, 0)
+		activities, total, err = h.activityService.GetActivities(c.Request.Context(), repository.AuditLogFilters{Own: &user.ID, OrganizationID: orgID, RestrictOrganizations: true, OrganizationIDs: reach}, limit, 0)
 	} else {
 		activities, total, err = h.activityService.GetRecentActivities(c.Request.Context(), &user.ID, orgID, limit)
 	}
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusInternalServerError, "Internal Server Error", err.Error())
+		apierror.Internal(c, "Could not read activities", err)
 		return
 	}
 
-	activitiesData := make([]jsonapi.Resource[ActivityAttributes], len(activities))
-	for i, act := range activities {
-		attrs := ActivityAttributes{
-			Action:       act.Action,
-			ResourceType: act.ResourceType,
-			Details:      act.Details,
-			CreatedAt:    jsonapi.FormatTime(act.CreatedAt),
-			PreChain:     act.PreChain,
-		}
-
-		// Convert UUID pointers to strings (or omit if nil)
-		if act.ResourceID != nil {
-			attrs.ResourceID = renderResourceID(*act.ResourceID)
-		}
-		if act.UserID != nil {
-			attrs.UserID = act.UserID.String()
-		}
-		if act.OrganizationID != nil {
-			attrs.OrganizationID = act.OrganizationID.String()
-		}
-		if act.ProjectID != nil {
-			attrs.ProjectID = act.ProjectID.String()
-		}
-		if act.WorkspaceID != nil {
-			attrs.WorkspaceID = act.WorkspaceID.String()
-		}
-
-		activitiesData[i] = jsonapi.Resource[ActivityAttributes]{
-			ID:         act.ID.String(),
-			Type:       "activity",
-			Attributes: attrs,
-		}
+	activitiesData, err := h.activityResources(c, user, namedIn, visible, activities)
+	if err != nil {
+		apierror.Internal(c, "Failed to read who acted", err)
+		return
 	}
 
 	// A top-N view, so one page of `limit` with a total-count describing everything that matched
@@ -456,6 +429,94 @@ func (h *ActivityHandlerV2) GetRecentActivities(c *gin.Context) {
 	// /api/v2/activities keeps the offset-style one by owner decision in #756 - the two are
 	// deliberately different and the census test records both.
 	jsonapi.WriteDocumentMeta(c, http.StatusOK, activitiesData, jsonapi.NewPaginationMeta(1, limit, total))
+}
+
+// activityResources renders rows with who acted, as far as the caller may know. orgID is the organization
+// the caller was authorized to read, nil for a person's own log, and visible what it reads of that
+// organization, nil for an owner:
+//   - an owner sees the name of everybody, and of the keys of the organization and its teams;
+//   - who manages membership sees the people the members page lists;
+//   - any other person sees only their own name. A key has none, and does not see its maker's.
+//
+// Who is not in the organization, or has no account, is a former member, said only to who may see the
+// members. All people of a page are read at once.
+func (h *ActivityHandlerV2) activityResources(c *gin.Context, caller *models.User, orgID *uuid.UUID, visible *repository.AuditVisibility, rows []repository.ActivityRow) ([]jsonapi.Resource[ActivityAttributes], error) {
+	owner := orgID != nil && visible == nil
+	var people map[uuid.UUID]repository.OrganizationPerson
+	if owner || (orgID != nil && visible.Membership) {
+		ids := map[uuid.UUID]struct{}{}
+		for i := range rows {
+			if id, isPerson := personActed(&rows[i]); isPerson {
+				ids[id] = struct{}{}
+			}
+		}
+		var err error
+		if people, err = h.orgRepo.People(c.Request.Context(), *orgID, slices.Collect(maps.Keys(ids))); err != nil {
+			return nil, err
+		}
+	}
+	kind, _ := c.Get("token_kind")
+	tokenKind, _ := kind.(string)
+	isPerson := tokenKind == "" || tokenKind == models.APIKeyKindUser
+
+	out := make([]jsonapi.Resource[ActivityAttributes], len(rows))
+	for i := range rows {
+		attrs := activityAttributes(&rows[i])
+		if id, acted := personActed(&rows[i]); acted {
+			person, found := people[id]
+			switch {
+			case found && (owner || person.Listed):
+				attrs.ActorName, attrs.ActorEmail = person.Name, person.Email
+			case isPerson && id == caller.ID:
+				attrs.ActorName, attrs.ActorEmail = caller.Name, caller.Email
+			case people != nil && !found:
+				attrs.ActorFormerMember = true
+			}
+		} else if k := deref(rows[i].TokenKind); owner && (k == "org" || k == "team") {
+			attrs.ActorName = deref(rows[i].ActorDisplay)
+		}
+		out[i] = jsonapi.Resource[ActivityAttributes]{ID: rows[i].ID.String(), Type: "activity", Attributes: attrs}
+	}
+	return out, nil
+}
+
+// personActed returns the user who caused an event in the browser or with a personal token, and whether
+// one did. Any other event may name a user too: the maker of a key, or whom the system acted on.
+func personActed(row *repository.ActivityRow) (uuid.UUID, bool) {
+	kind := deref(row.ActorType)
+	byPerson := kind == "" || kind == "user" || (kind == "token" && deref(row.TokenKind) == "user")
+	if row.UserID == nil || !byPerson {
+		return uuid.Nil, false
+	}
+	return *row.UserID, true
+}
+
+// activityAttributes renders a row without who acted beyond the recorded identifiers.
+func activityAttributes(act *repository.ActivityRow) ActivityAttributes {
+	attrs := ActivityAttributes{
+		Action:       act.Action,
+		ResourceType: act.ResourceType,
+		Details:      act.Details,
+		CreatedAt:    jsonapi.FormatTime(act.CreatedAt),
+		ActorType:    deref(act.ActorType),
+		PreChain:     act.PreChain,
+	}
+	if act.ResourceID != nil {
+		attrs.ResourceID = renderResourceID(*act.ResourceID)
+	}
+	if act.UserID != nil {
+		attrs.UserID = act.UserID.String()
+	}
+	if act.OrganizationID != nil {
+		attrs.OrganizationID = act.OrganizationID.String()
+	}
+	if act.ProjectID != nil {
+		attrs.ProjectID = act.ProjectID.String()
+	}
+	if act.WorkspaceID != nil {
+		attrs.WorkspaceID = act.WorkspaceID.String()
+	}
+	return attrs
 }
 
 // renderResourceID renders a stored resource identifier as the activity feed always has (D1): a value

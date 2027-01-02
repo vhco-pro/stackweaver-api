@@ -29,6 +29,7 @@ import (
 	"github.com/michielvha/stackweaver/core/services/vcs"
 	"github.com/michielvha/stackweaver/core/storage/storagetest"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // fakeComparer is a VCS provider that compares branches from fixed values and records every call.
@@ -377,6 +378,87 @@ func TestPlaybookDetailSnapshotFile(t *testing.T) {
 	if code, _ := f.get(t, path, f.stranger(t)); code != http.StatusNotFound {
 		t.Errorf("a caller of another organization got %d, want 404", code)
 	}
+}
+
+// replacingStore runs replace before its first read, as a sync that publishes and cleans up meanwhile does.
+type replacingStore struct {
+	*storagetest.Memory
+	replace func()
+}
+
+func (s *replacingStore) GetStream(ctx context.Context, key string) (io.ReadCloser, error) {
+	if replace := s.replace; replace != nil {
+		s.replace = nil
+		replace()
+	}
+	return s.Memory.GetStream(ctx, key)
+}
+
+// A sync that replaces the snapshot while the file is read deletes the old archive. The file then comes
+// from the new one, not from an answer that the snapshot is missing.
+func TestGetPlaybookSnapshotFile_ReadsTheSnapshotThatReplacedIt(t *testing.T) {
+	f := setupPlaybookDetail(t)
+	store := &replacingStore{Memory: storagetest.NewMemory()}
+	f.handler.SetSnapshotStorage(store)
+	f.sourceRoutes(&fakeComparer{})
+	publish := func(commit, content string) string {
+		t.Helper()
+		data := snapshotArchive(t, map[string]string{"site.yml": content})
+		upload := f.publish(t, commit, "", "")
+		sum := sha256.Sum256(data)
+		require.NoError(t, f.db.Model(upload).Updates(map[string]any{"sha256": hex.EncodeToString(sum[:]), "size_bytes": len(data)}).Error)
+		key := ansible.PlaybookCaptureKey(f.playbook.ID, upload.ID)
+		require.NoError(t, store.Put(t.Context(), key, data))
+		return key
+	}
+	old := publish("c0ffee", "old\n")
+	store.replace = func() {
+		publish("decade", "new\n")
+		require.NoError(t, store.Delete(t.Context(), old))
+	}
+	code, body := f.get(t, "/ansible/playbooks/"+f.playbook.ID.String()+"/snapshot-file")
+	require.Equal(t, http.StatusOK, code, "%v", body)
+	meta, _ := body["meta"].(map[string]any)
+	file, _ := meta["snapshot-file"].(map[string]any)
+	require.Equal(t, "new\n", file["content"])
+	require.Equal(t, "decade", file["commit"])
+}
+
+// The same sync may delete the old upload's row after the request read the playbook and before it reads
+// the upload.
+func TestGetPlaybookSnapshotFile_ReadsTheUploadThatReplacedIt(t *testing.T) {
+	f := setupPlaybookDetail(t)
+	store := storagetest.NewMemory()
+	f.handler.SetSnapshotStorage(store)
+	f.sourceRoutes(&fakeComparer{})
+	publish := func(commit, content string) *models.PlaybookSnapshotUpload {
+		t.Helper()
+		data := snapshotArchive(t, map[string]string{"site.yml": content})
+		upload := f.publish(t, commit, "", "")
+		sum := sha256.Sum256(data)
+		require.NoError(t, f.db.Model(upload).Updates(map[string]any{"sha256": hex.EncodeToString(sum[:]), "size_bytes": len(data)}).Error)
+		require.NoError(t, store.Put(t.Context(), ansible.PlaybookCaptureKey(f.playbook.ID, upload.ID), data))
+		return upload
+	}
+	old := publish("c0ffee", "old\n")
+	const name = "test:replace-upload"
+	replaced := false
+	require.NoError(t, f.db.Callback().Query().Before("gorm:query").Register(name, func(tx *gorm.DB) {
+		if _, upload := tx.Statement.Dest.(*models.PlaybookSnapshotUpload); !upload || replaced {
+			return
+		}
+		replaced = true
+		publish("decade", "new\n")
+		require.NoError(t, f.db.Delete(&models.PlaybookSnapshotUpload{}, "id = ?", old.ID).Error)
+	}))
+	t.Cleanup(func() { _ = f.db.Callback().Query().Remove(name) })
+	code, body := f.get(t, "/ansible/playbooks/"+f.playbook.ID.String()+"/snapshot-file")
+	require.True(t, replaced)
+	require.Equal(t, http.StatusOK, code, "%v", body)
+	meta, _ := body["meta"].(map[string]any)
+	file, _ := meta["snapshot-file"].(map[string]any)
+	require.Equal(t, "new\n", file["content"])
+	require.Equal(t, "decade", file["commit"])
 }
 
 // A published snapshot holds the whole repository it was captured from, so an edit of the playbook's

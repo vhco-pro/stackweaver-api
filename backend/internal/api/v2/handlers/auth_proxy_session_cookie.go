@@ -258,10 +258,13 @@ func (p *AuthProxy) storeSessionFromResponse(c *gin.Context, sessionID string, r
 	// updateSession the existing cookie entry might be a decoy that
 	// somehow round-tripped - preserve the flag and skip the
 	// fetchSessionUserID call (the id is fake; the lookup would 404).
-	if existing := p.findSessionEntry(c, resp.SessionID); existing != nil && existing.Decoy {
-		entry.Decoy = true
-		p.upsertSessionEntry(c, entry)
-		return
+	// A session Zitadel just created is real whatever the cookie held.
+	if sessionID != "" {
+		if existing := p.findSessionEntry(c, resp.SessionID); existing != nil && existing.Decoy {
+			entry.Decoy = true
+			p.upsertSessionEntry(c, entry)
+			return
+		}
 	}
 
 	if existing := p.findSessionEntry(c, resp.SessionID); existing != nil && existing.UserID != "" {

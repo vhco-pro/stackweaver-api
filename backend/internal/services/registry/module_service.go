@@ -57,45 +57,33 @@ func (s *ModuleService) ListVisibleModules(f repository.ModuleListFilter, orgs [
 	return s.moduleRepo.ListVisible(f, orgs, limit, offset)
 }
 
-// GetModule gets a module by organization name, module name, and provider
-func (s *ModuleService) GetModule(namespace, name, provider string) (*models.Module, error) {
-	org, err := s.orgRepo.GetByName(namespace)
+// ResolveModule reads the module identity at a registry protocol address.
+func (s *ModuleService) ResolveModule(ctx context.Context, namespace, name, provider string) (*models.Module, error) {
+	org, err := s.orgRepo.WithContext(ctx).GetByName(namespace)
 	if err != nil {
 		return nil, err
 	}
-
-	return s.moduleRepo.GetByOrganizationAndName(org.ID, name, provider)
+	return s.moduleRepo.ResolveRegistryModule(ctx, org.ID, name, provider)
 }
 
-// GetModuleVersions gets all versions for a module, with their submodules but without their README and
-// the rest of their metadata
-func (s *ModuleService) GetModuleVersions(namespace, name, provider string) ([]models.ModuleVersion, error) {
-	module, err := s.GetModule(namespace, name, provider)
-	if err != nil {
-		return nil, err
-	}
-
-	return s.moduleVersionRepo.ListSubmodulesByModule(module.ID)
+// GetModuleDetails loads metadata and associations for the resolved module.
+func (s *ModuleService) GetModuleDetails(ctx context.Context, id uuid.UUID) (*models.Module, error) {
+	return s.moduleRepo.WithContext(ctx).GetByID(id)
 }
 
-// GetLatestVersion gets the latest version for a module
-func (s *ModuleService) GetLatestVersion(namespace, name, provider string) (*models.ModuleVersion, error) {
-	module, err := s.GetModule(namespace, name, provider)
-	if err != nil {
-		return nil, err
-	}
-
-	return s.moduleVersionRepo.GetLatest(module.ID)
+// GetModuleVersions lists versions and submodules of the resolved module.
+func (s *ModuleService) GetModuleVersions(ctx context.Context, id uuid.UUID) ([]models.ModuleVersion, error) {
+	return s.moduleVersionRepo.WithContext(ctx).ListSubmodulesByModule(id)
 }
 
-// GetModuleVersion gets a specific version of a module
-func (s *ModuleService) GetModuleVersion(namespace, name, provider, version string) (*models.ModuleVersion, error) {
-	module, err := s.GetModule(namespace, name, provider)
-	if err != nil {
-		return nil, err
-	}
+// GetLatestVersion reads the latest version of the resolved module.
+func (s *ModuleService) GetLatestVersion(ctx context.Context, id uuid.UUID) (*models.ModuleVersion, error) {
+	return s.moduleVersionRepo.WithContext(ctx).GetLatest(id)
+}
 
-	return s.moduleVersionRepo.GetByModuleAndVersion(module.ID, version)
+// GetModuleVersion reads a publication of the resolved module.
+func (s *ModuleService) GetModuleVersion(ctx context.Context, id uuid.UUID, version string) (*models.ModuleVersion, error) {
+	return s.moduleVersionRepo.GetPublication(ctx, id, version)
 }
 
 // OpenArchiveOf opens the tarball of the publication moduleVersion is the row of, for streaming.
@@ -114,7 +102,11 @@ func (s *ModuleService) OpenArchiveOf(ctx context.Context, moduleVersion *models
 
 // OpenArchive opens a module version's tarball for streaming. The caller closes it.
 func (s *ModuleService) OpenArchive(ctx context.Context, namespace, name, provider, version string) (io.ReadCloser, error) {
-	moduleVersion, err := s.GetModuleVersion(namespace, name, provider, version)
+	module, err := s.ResolveModule(ctx, namespace, name, provider)
+	if err != nil {
+		return nil, err
+	}
+	moduleVersion, err := s.GetModuleVersion(ctx, module.ID, version)
 	if err != nil {
 		return nil, err
 	}

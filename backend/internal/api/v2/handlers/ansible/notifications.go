@@ -68,7 +68,7 @@ func NewNotificationHandler(
 func (h *NotificationHandler) resolveOrg(c *gin.Context, write bool) *models.Organization {
 	org, err := h.orgRepo.GetByName(c.Param("name"))
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return nil
 	}
 	user, err := h.authService.GetUserFromContext(c)
@@ -447,7 +447,7 @@ func (h *NotificationHandler) resolveTemplate(c *gin.Context, write bool) *model
 	}
 	template, err := h.repo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Notification template not found")
+		jsonapi.WriteLookupError(c, err, "Notification template not found")
 		return nil
 	}
 	user, err := h.authService.GetUserFromContext(c)
@@ -536,9 +536,10 @@ func (h *NotificationHandler) Attach(c *gin.Context) {
 		jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "Invalid notification template ID")
 		return
 	}
-	notification, err := h.repo.GetByID(ntID)
-	if err != nil || notification.OrganizationID != org.ID {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Notification template not found in this organization")
+	ctx := c.Request.Context()
+	notification, err := h.repo.GetInOrganization(ctx, ntID, org.ID)
+	if err != nil {
+		jsonapi.WriteLookupError(c, err, "Notification template not found in this organization")
 		return
 	}
 
@@ -560,8 +561,12 @@ func (h *NotificationHandler) Attach(c *gin.Context) {
 			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "Invalid job template ID")
 			return
 		}
-		jobTemplate, err := h.templateRepo.GetByID(jtID)
-		if err != nil || jobTemplate.Project.OrganizationID != org.ID {
+		inOrg, err := h.workflowRepo.OrganizationScope().WithContext(ctx).JobTemplateInOrganization(jtID, org.ID)
+		if err != nil {
+			jsonapi.WriteLookupError(c, err, "Job template not found in this organization")
+			return
+		}
+		if !inOrg {
 			jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Job template not found in this organization")
 			return
 		}
@@ -572,8 +577,12 @@ func (h *NotificationHandler) Attach(c *gin.Context) {
 			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "Invalid workflow ID")
 			return
 		}
-		workflow, err := h.workflowRepo.GetByID(wfID)
-		if err != nil || workflow.OrganizationID != org.ID {
+		inOrg, err := h.workflowRepo.OrganizationScope().WithContext(ctx).WorkflowInOrganization(wfID, org.ID)
+		if err != nil {
+			jsonapi.WriteLookupError(c, err, "Workflow not found in this organization")
+			return
+		}
+		if !inOrg {
 			jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workflow not found in this organization")
 			return
 		}
@@ -606,8 +615,12 @@ func (h *NotificationHandler) Detach(c *gin.Context) {
 	}
 	// Org boundary: the attachment's channel must belong to the URL org, or a
 	// caller could delete another org's attachment by ID.
-	attachment, err := h.repo.GetAttachmentByID(id)
-	if err != nil || attachment.NotificationTemplate.OrganizationID != org.ID {
+	inOrg, err := h.repo.AttachmentInOrganization(c.Request.Context(), id, org.ID)
+	if err != nil {
+		jsonapi.WriteLookupError(c, err, "Notification attachment not found in this organization")
+		return
+	}
+	if !inOrg {
 		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Notification attachment not found in this organization")
 		return
 	}
@@ -630,7 +643,7 @@ func (h *NotificationHandler) ListForJobTemplate(c *gin.Context) {
 	// organization (attachments expose channel names + trigger config).
 	template, err := h.templateRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Job template not found")
+		jsonapi.WriteLookupError(c, err, "Job template not found")
 		return
 	}
 	user, err := h.authService.GetUserFromContext(c)

@@ -3,6 +3,7 @@
 package handlers
 
 import (
+	"cmp"
 	"errors"
 	"net/http"
 
@@ -50,34 +51,8 @@ func NewTeamProjectAccessHandlerV2(
 
 type CreateTeamProjectAccessRequestV2 struct {
 	Data struct {
-		Type       string `json:"type" binding:"required"`
-		Attributes struct {
-			// Fixed access level (required: "admin", "maintain", "write", "read", "custom")
-			Access *string `json:"access,omitempty"`
-
-			// Custom project access permissions (nested block in JSON:API)
-			// TFE sends these as a nested "project-access" block when using custom permissions
-			ProjectAccess struct {
-				Settings     *string `json:"settings,omitempty"`      // "read", "update", "delete"
-				Teams        *string `json:"teams,omitempty"`         // "none", "read", "manage"
-				VariableSets *string `json:"variable-sets,omitempty"` // "none", "read", "write"
-			} `json:"project-access,omitempty"`
-
-			// Custom workspace access permissions (nested block in JSON:API)
-			// TFE sends these as a nested "workspace-access" block when using custom permissions
-			// These apply to ALL workspaces within the project
-			WorkspaceAccess struct {
-				Runs          *string `json:"runs,omitempty"`           // "read", "plan", "apply"
-				SentinelMocks *string `json:"sentinel-mocks,omitempty"` // "none", "read"
-				StateVersions *string `json:"state-versions,omitempty"` // "none", "read-outputs", "read", "write"
-				Variables     *string `json:"variables,omitempty"`      // "none", "read", "write"
-				Create        *bool   `json:"create,omitempty"`         // permission to create workspaces
-				Locking       *bool   `json:"locking,omitempty"`        // permission to lock/unlock workspaces
-				Move          *bool   `json:"move,omitempty"`           // permission to move workspaces
-				Delete        *bool   `json:"delete,omitempty"`         // permission to delete workspaces
-				RunTasks      *bool   `json:"run-tasks,omitempty"`      // permission to manage run tasks
-			} `json:"workspace-access,omitempty"`
-		} `json:"attributes"`
+		Type          string                 `json:"type" binding:"required"`
+		Attributes    teamProjectAccessInput `json:"attributes"`
 		Relationships struct {
 			Team struct {
 				Data struct {
@@ -97,36 +72,95 @@ type CreateTeamProjectAccessRequestV2 struct {
 
 type UpdateTeamProjectAccessRequestV2 struct {
 	Data struct {
-		ID         string `json:"id,omitempty" doc:"On PATCH, a nonempty ID must identify the resource selected by the URL."`
-		Type       string `json:"type" binding:"required"`
-		Attributes struct {
-			// Fixed access level (optional: "admin", "maintain", "write", "read", "custom")
-			Access *string `json:"access,omitempty"`
-
-			// Custom project access permissions (nested block in JSON:API)
-			// TFE sends these as a nested "project-access" block when using custom permissions
-			ProjectAccess struct {
-				Settings     *string `json:"settings,omitempty"`      // "read", "update", "delete"
-				Teams        *string `json:"teams,omitempty"`         // "none", "read", "manage"
-				VariableSets *string `json:"variable-sets,omitempty"` // "none", "read", "write"
-			} `json:"project-access,omitempty"`
-
-			// Custom workspace access permissions (nested block in JSON:API)
-			// TFE sends these as a nested "workspace-access" block when using custom permissions
-			// These apply to ALL workspaces within the project
-			WorkspaceAccess struct {
-				Runs          *string `json:"runs,omitempty"`           // "read", "plan", "apply"
-				SentinelMocks *string `json:"sentinel-mocks,omitempty"` // "none", "read"
-				StateVersions *string `json:"state-versions,omitempty"` // "none", "read-outputs", "read", "write"
-				Variables     *string `json:"variables,omitempty"`      // "none", "read", "write"
-				Create        *bool   `json:"create,omitempty"`         // permission to create workspaces
-				Locking       *bool   `json:"locking,omitempty"`        // permission to lock/unlock workspaces
-				Move          *bool   `json:"move,omitempty"`           // permission to move workspaces
-				Delete        *bool   `json:"delete,omitempty"`         // permission to delete workspaces
-				RunTasks      *bool   `json:"run-tasks,omitempty"`      // permission to manage run tasks
-			} `json:"workspace-access,omitempty"`
-		} `json:"attributes"`
+		ID         string                 `json:"id,omitempty" doc:"On PATCH, a nonempty ID must identify the resource selected by the URL."`
+		Type       string                 `json:"type" binding:"required"`
+		Attributes teamProjectAccessInput `json:"attributes"`
 	} `json:"data" binding:"required"`
+}
+
+type teamProjectAccessInput struct {
+	Access        *string `json:"access,omitempty"`
+	ProjectAccess struct {
+		Settings     *string `json:"settings,omitempty"`
+		Teams        *string `json:"teams,omitempty"`
+		VariableSets *string `json:"variable-sets,omitempty"`
+	} `json:"project-access,omitempty"`
+	WorkspaceAccess struct {
+		Runs          *string `json:"runs,omitempty"`
+		SentinelMocks *string `json:"sentinel-mocks,omitempty"`
+		StateVersions *string `json:"state-versions,omitempty"`
+		Variables     *string `json:"variables,omitempty"`
+		Create        *bool   `json:"create,omitempty"`
+		Locking       *bool   `json:"locking,omitempty"`
+		Move          *bool   `json:"move,omitempty"`
+		Delete        *bool   `json:"delete,omitempty"`
+		RunTasks      *bool   `json:"run-tasks,omitempty"`
+	} `json:"workspace-access,omitempty"`
+}
+
+func (in teamProjectAccessInput) apply(access *models.TeamProjectAccess, creating bool) error {
+	level := ""
+	if in.Access != nil {
+		level = *in.Access
+	}
+	p, w := in.ProjectAccess, in.WorkspaceAccess
+	custom := p.Settings != nil || p.Teams != nil || p.VariableSets != nil ||
+		w.Runs != nil || w.SentinelMocks != nil || w.StateVersions != nil || w.Variables != nil ||
+		w.Create != nil || w.Locking != nil || w.Move != nil || w.Delete != nil || w.RunTasks != nil
+	if err := checkTeamGrantLevel(in.Access, custom, "admin", "maintain", "write", "read", "custom"); err != nil {
+		return err
+	}
+	if level == "" {
+		if creating {
+			return errors.New("access is required")
+		}
+		if !custom {
+			return nil
+		}
+	}
+	if level != "" && level != "custom" {
+		access.Access = &level
+		access.ProjectSettings, access.ProjectTeams, access.ProjectVariableSets = nil, nil, nil
+		access.WorkspaceRuns, access.WorkspaceSentinelMocks, access.WorkspaceStateVersions, access.WorkspaceVariables = nil, nil, nil, nil
+		access.WorkspaceCreate, access.WorkspaceLocking, access.WorkspaceMove, access.WorkspaceDelete, access.WorkspaceRunTasks = nil, nil, nil, nil, nil
+		return nil
+	}
+	wasCustom := access.Access != nil && *access.Access == "custom"
+	if !wasCustom && level != "custom" {
+		return errFixedTeamGrant
+	}
+	if err := errors.Join(
+		checkTeamGrantChoice("project-access.settings", p.Settings, "read", "update", "delete"),
+		checkTeamGrantChoice("project-access.teams", p.Teams, "none", "read", "manage"),
+		checkTeamGrantChoice("project-access.variable-sets", p.VariableSets, "none", "read", "write"),
+		checkTeamGrantChoice("workspace-access.runs", w.Runs, "read", "plan", "apply"),
+		checkTeamGrantChoice("workspace-access.sentinel-mocks", w.SentinelMocks, "none", "read"),
+		checkTeamGrantChoice("workspace-access.state-versions", w.StateVersions, "none", "read-outputs", "read", "write"),
+		checkTeamGrantChoice("workspace-access.variables", w.Variables, "none", "read", "write"),
+	); err != nil {
+		return err
+	}
+	if !wasCustom {
+		access.ProjectSettings, access.ProjectTeams, access.ProjectVariableSets = new("read"), new("none"), new("none")
+		access.WorkspaceRuns, access.WorkspaceSentinelMocks = new("read"), new("none")
+		access.WorkspaceStateVersions, access.WorkspaceVariables = new("none"), new("none")
+		access.WorkspaceCreate, access.WorkspaceLocking, access.WorkspaceMove = new(false), new(false), new(false)
+		access.WorkspaceDelete, access.WorkspaceRunTasks = new(false), new(false)
+	}
+	access.Access = new("custom")
+	access.ProjectSettings = cmp.Or(p.Settings, access.ProjectSettings)
+	access.ProjectTeams = cmp.Or(p.Teams, access.ProjectTeams)
+	access.ProjectVariableSets = cmp.Or(p.VariableSets, access.ProjectVariableSets)
+	access.WorkspaceRuns = cmp.Or(w.Runs, access.WorkspaceRuns)
+	access.WorkspaceSentinelMocks = cmp.Or(w.SentinelMocks, access.WorkspaceSentinelMocks)
+	access.WorkspaceStateVersions = cmp.Or(w.StateVersions, access.WorkspaceStateVersions)
+	access.WorkspaceVariables = cmp.Or(w.Variables, access.WorkspaceVariables)
+	access.WorkspaceCreate = cmp.Or(w.Create, access.WorkspaceCreate)
+	access.WorkspaceLocking = cmp.Or(w.Locking, access.WorkspaceLocking)
+	access.WorkspaceMove = cmp.Or(w.Move, access.WorkspaceMove)
+	access.WorkspaceDelete = cmp.Or(w.Delete, access.WorkspaceDelete)
+	access.WorkspaceRunTasks = cmp.Or(w.RunTasks, access.WorkspaceRunTasks)
+	return nil
 }
 
 // formatTeamProjectAccessResponse formats a team project access in TFE-compatible JSON:API format
@@ -142,8 +176,7 @@ func formatTeamProjectAccessResponse(access *models.TeamProjectAccess) jsonapi.R
 
 	// TFE behavior: If custom permissions are set, access should be "custom"
 	// If fixed access level is set, use that
-	if hasCustomPermissions {
-		// Custom permissions: set access to "custom", with TFE's defaults where unspecified
+	if hasCustomPermissions || (access.Access != nil && *access.Access == "custom") {
 		attributes.Access = "custom"
 
 		projectAccess := &TeamProjectProjectAccess{
@@ -163,7 +196,6 @@ func formatTeamProjectAccessResponse(access *models.TeamProjectAccess) jsonapi.R
 		attributes.ProjectAccess = projectAccess
 
 		workspaceAccess := &TeamProjectWorkspaceAccess{
-			Runs:          "read",
 			SentinelMocks: "none",
 			StateVersions: "none",
 			Variables:     "none",
@@ -251,7 +283,7 @@ func (h *TeamProjectAccessHandlerV2) list(c *gin.Context, projectIDStr string, e
 	// Verify project exists and user has access
 	project, err := h.projectRepo.GetByID(projectID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Project not found")
+		jsonapi.WriteLookupError(c, err, "Project not found")
 		return
 	}
 
@@ -387,7 +419,7 @@ func (h *TeamProjectAccessHandlerV2) Create(c *gin.Context) {
 	// Verify project exists
 	project, err := h.projectRepo.GetByID(projectID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Project not found")
+		jsonapi.WriteLookupError(c, err, "Project not found")
 		return
 	}
 
@@ -427,205 +459,21 @@ func (h *TeamProjectAccessHandlerV2) Create(c *gin.Context) {
 
 	// The team is looked at only now, after the caller's right to grant access on the project, so a
 	// caller without it learns nothing about a team id. One of another organization is answered as
-	// one that does not exist, and granting a team access takes seeing it (team_access_visibility.go).
-	team, err := h.teamRepo.GetByID(teamID)
-	if err != nil || team.OrganizationID != project.OrganizationID {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Team not found")
+	// one that does not exist.
+	// Granting a team access takes seeing the team (team_access_visibility.go).
+	team, ok := visibleTeamByID(c, h.rbacService, h.teamRepo, user.ID, teamID)
+	if !ok {
 		return
 	}
-	if !teamVisibleTo(c, h.rbacService, user.ID, team) {
-		return
-	}
-
-	// Validate: access is required (unlike workspace access where either access OR permissions is required)
-	attrs := req.Data.Attributes
-	hasAccess := attrs.Access != nil && *attrs.Access != ""
-
-	// Check if custom permissions are provided (nested blocks: project-access and workspace-access)
-	// TFE sends these as nested blocks in JSON:API format
-	hasProjectAccessBlock := attrs.ProjectAccess.Settings != nil || attrs.ProjectAccess.Teams != nil || attrs.ProjectAccess.VariableSets != nil
-	hasWorkspaceAccessBlock := attrs.WorkspaceAccess.Runs != nil || attrs.WorkspaceAccess.SentinelMocks != nil || attrs.WorkspaceAccess.StateVersions != nil ||
-		attrs.WorkspaceAccess.Variables != nil || attrs.WorkspaceAccess.Create != nil || attrs.WorkspaceAccess.Locking != nil ||
-		attrs.WorkspaceAccess.Move != nil || attrs.WorkspaceAccess.Delete != nil || attrs.WorkspaceAccess.RunTasks != nil
-	hasCustomPermissions := hasProjectAccessBlock || hasWorkspaceAccessBlock
-
-	// When using custom permissions, provider sends access="custom" AND nested permission blocks
-	isCustomAccess := hasAccess && *attrs.Access == "custom"
-
-	// Debug: Log validation state
-	logger.Debugf("TeamProjectAccess Create: hasAccess=%v, access=%v, hasProjectAccessBlock=%v, hasWorkspaceAccessBlock=%v, hasCustomPermissions=%v, isCustomAccess=%v",
-		hasAccess, attrs.Access, hasProjectAccessBlock, hasWorkspaceAccessBlock, hasCustomPermissions, isCustomAccess)
-
-	if !hasAccess {
-		jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "access is required")
+	if team.OrganizationID != project.OrganizationID {
+		jsonapi.WriteError(c, http.StatusNotFound, jsonapi.TitleNotFound, "Team not found")
 		return
 	}
 
-	if hasAccess && hasCustomPermissions && !isCustomAccess {
-		jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "Cannot provide both 'access' and custom permission attributes unless access is 'custom'. Use either 'access' OR custom permission attributes")
+	accessEntry := &models.TeamProjectAccess{TeamID: teamID, ProjectID: projectID}
+	if err := req.Data.Attributes.apply(accessEntry, true); err != nil {
+		writeTeamGrantError(c, err)
 		return
-	}
-
-	// If access is "custom", both project-access and workspace-access blocks must be provided
-	if isCustomAccess && (!hasProjectAccessBlock || !hasWorkspaceAccessBlock) {
-		missing := []string{}
-		if !hasProjectAccessBlock {
-			missing = append(missing, "project-access")
-		}
-		if !hasWorkspaceAccessBlock {
-			missing = append(missing, "workspace-access")
-		}
-		missingStr := ""
-		for i, m := range missing {
-			if i > 0 {
-				missingStr += ", "
-			}
-			missingStr += m
-		}
-		jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "When using access='custom', both 'project-access' and 'workspace-access' blocks are required. Missing: "+missingStr)
-		return
-	}
-
-	// Build TeamProjectAccess model
-	accessEntry := &models.TeamProjectAccess{
-		TeamID:    teamID,
-		ProjectID: projectID,
-	}
-
-	// Set access level or custom permissions
-	if hasAccess && !isCustomAccess {
-		access := *attrs.Access
-		// Validate access level using switch statement
-		switch access {
-		case "admin", "maintain", "write", "read":
-			accessEntry.Access = &access
-		default:
-			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "access must be one of: admin, maintain, write, read, custom")
-			return
-		}
-	} else if hasCustomPermissions || isCustomAccess {
-		// Custom permissions: access should be "custom" in database
-		// When access="custom" is sent, we use it and process the nested permission blocks
-		customAccess := "custom"
-		accessEntry.Access = &customAccess
-
-		// Note: Validation for blocks already done above, so we can proceed here
-
-		// Parse custom project access permissions (all fields are required when using custom permissions)
-		if attrs.ProjectAccess.Settings == nil {
-			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "project-access.settings is required when using custom permissions")
-			return
-		}
-		settingsVal := *attrs.ProjectAccess.Settings
-		if settingsVal != "read" && settingsVal != "update" && settingsVal != "delete" {
-			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "project-access.settings must be one of: read, update, delete")
-			return
-		}
-		accessEntry.ProjectSettings = &settingsVal
-
-		if attrs.ProjectAccess.Teams == nil {
-			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "project-access.teams is required when using custom permissions")
-			return
-		}
-		teamsVal := *attrs.ProjectAccess.Teams
-		if teamsVal != "none" && teamsVal != "read" && teamsVal != "manage" {
-			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "project-access.teams must be one of: none, read, manage")
-			return
-		}
-		accessEntry.ProjectTeams = &teamsVal
-
-		if attrs.ProjectAccess.VariableSets == nil {
-			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "project-access.variable-sets is required when using custom permissions")
-			return
-		}
-		variableSetsVal := *attrs.ProjectAccess.VariableSets
-		if variableSetsVal != "none" && variableSetsVal != "read" && variableSetsVal != "write" {
-			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "project-access.variable-sets must be one of: none, read, write")
-			return
-		}
-		accessEntry.ProjectVariableSets = &variableSetsVal
-
-		// Parse custom workspace access permissions (all fields are required when using custom permissions)
-		if attrs.WorkspaceAccess.Runs == nil {
-			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "workspace-access.runs is required when using custom permissions")
-			return
-		}
-		runsVal := *attrs.WorkspaceAccess.Runs
-		if runsVal != "read" && runsVal != "plan" && runsVal != "apply" {
-			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "workspace-access.runs must be one of: read, plan, apply")
-			return
-		}
-		accessEntry.WorkspaceRuns = &runsVal
-
-		if attrs.WorkspaceAccess.SentinelMocks == nil {
-			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "workspace-access.sentinel-mocks is required when using custom permissions")
-			return
-		}
-		sentinelMocksVal := *attrs.WorkspaceAccess.SentinelMocks
-		if sentinelMocksVal != "none" && sentinelMocksVal != "read" {
-			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "workspace-access.sentinel-mocks must be one of: none, read")
-			return
-		}
-		accessEntry.WorkspaceSentinelMocks = &sentinelMocksVal
-
-		if attrs.WorkspaceAccess.StateVersions == nil {
-			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "workspace-access.state-versions is required when using custom permissions")
-			return
-		}
-		stateVersionsVal := *attrs.WorkspaceAccess.StateVersions
-		if stateVersionsVal != "none" && stateVersionsVal != "read" && stateVersionsVal != "read-outputs" && stateVersionsVal != "write" {
-			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "workspace-access.state-versions must be one of: none, read-outputs, read, write")
-			return
-		}
-		accessEntry.WorkspaceStateVersions = &stateVersionsVal
-
-		if attrs.WorkspaceAccess.Variables == nil {
-			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "workspace-access.variables is required when using custom permissions")
-			return
-		}
-		variablesVal := *attrs.WorkspaceAccess.Variables
-		if variablesVal != "none" && variablesVal != "read" && variablesVal != "write" {
-			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "workspace-access.variables must be one of: none, read, write")
-			return
-		}
-		accessEntry.WorkspaceVariables = &variablesVal
-
-		// Boolean permissions (optional in request, default to false if not provided)
-		// TFE allows these to be omitted, defaulting to false
-		if attrs.WorkspaceAccess.Create != nil {
-			accessEntry.WorkspaceCreate = attrs.WorkspaceAccess.Create
-		} else {
-			defaultFalse := false
-			accessEntry.WorkspaceCreate = &defaultFalse
-		}
-
-		if attrs.WorkspaceAccess.Locking != nil {
-			accessEntry.WorkspaceLocking = attrs.WorkspaceAccess.Locking
-		} else {
-			defaultFalse := false
-			accessEntry.WorkspaceLocking = &defaultFalse
-		}
-
-		if attrs.WorkspaceAccess.Move != nil {
-			accessEntry.WorkspaceMove = attrs.WorkspaceAccess.Move
-		} else {
-			defaultFalse := false
-			accessEntry.WorkspaceMove = &defaultFalse
-		}
-
-		if attrs.WorkspaceAccess.Delete != nil {
-			accessEntry.WorkspaceDelete = attrs.WorkspaceAccess.Delete
-		} else {
-			defaultFalse := false
-			accessEntry.WorkspaceDelete = &defaultFalse
-		}
-
-		if attrs.WorkspaceAccess.RunTasks != nil {
-			accessEntry.WorkspaceRunTasks = attrs.WorkspaceAccess.RunTasks
-		} else {
-			defaultFalse := false
-			accessEntry.WorkspaceRunTasks = &defaultFalse
-		}
 	}
 
 	// Check if access already exists
@@ -686,7 +534,7 @@ func (h *TeamProjectAccessHandlerV2) accessFromRoute(c *gin.Context, userID uuid
 
 	access, err = h.teamRepo.GetProjectAccessByID(accessID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Team project access not found")
+		jsonapi.WriteLookupError(c, err, "Team project access not found")
 		return nil, false
 	}
 
@@ -731,7 +579,7 @@ func (h *TeamProjectAccessHandlerV2) GetByID(c *gin.Context) {
 	// Verify project exists and user has access
 	project, err := h.projectRepo.GetByID(access.ProjectID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Project not found")
+		jsonapi.WriteLookupError(c, err, "Project not found")
 		return
 	}
 
@@ -780,7 +628,7 @@ func (h *TeamProjectAccessHandlerV2) UpdateByID(c *gin.Context) {
 	// Verify project exists and user has access
 	project, err := h.projectRepo.GetByID(access.ProjectID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Project not found")
+		jsonapi.WriteLookupError(c, err, "Project not found")
 		return
 	}
 
@@ -848,174 +696,9 @@ func applyTeamProjectAccessPatch(c *gin.Context, permissions *rbac.Service, user
 		return false
 	}
 
-	// Validate: either access OR custom permissions, not both (unless access is "custom")
-	attrs := req.Data.Attributes
-	hasAccess := attrs.Access != nil && *attrs.Access != ""
-
-	// Check if custom permissions are provided (nested blocks: project-access and workspace-access)
-	// TFE sends these as nested blocks in JSON:API format
-	hasProjectAccessBlock := attrs.ProjectAccess.Settings != nil || attrs.ProjectAccess.Teams != nil || attrs.ProjectAccess.VariableSets != nil
-	hasWorkspaceAccessBlock := attrs.WorkspaceAccess.Runs != nil || attrs.WorkspaceAccess.SentinelMocks != nil || attrs.WorkspaceAccess.StateVersions != nil ||
-		attrs.WorkspaceAccess.Variables != nil || attrs.WorkspaceAccess.Create != nil || attrs.WorkspaceAccess.Locking != nil ||
-		attrs.WorkspaceAccess.Move != nil || attrs.WorkspaceAccess.Delete != nil || attrs.WorkspaceAccess.RunTasks != nil
-	hasCustomPermissions := hasProjectAccessBlock || hasWorkspaceAccessBlock
-
-	// When using custom permissions, provider sends access="custom" AND nested permission blocks
-	isCustomAccess := hasAccess && *attrs.Access == "custom"
-
-	if hasAccess && hasCustomPermissions && !isCustomAccess {
-		jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "Cannot provide both 'access' and custom permission attributes unless access is 'custom'. Use either 'access' OR custom permission attributes")
+	if err := req.Data.Attributes.apply(access, false); err != nil {
+		writeTeamGrantError(c, err)
 		return false
-	}
-
-	// Update access level or custom permissions
-	if hasAccess && !isCustomAccess {
-		accessVal := *attrs.Access
-		// Validate access level using switch statement
-		switch accessVal {
-		case "admin", "maintain", "write", "read":
-			// Clear custom permissions and set access
-			access.Access = &accessVal
-		default:
-			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "access must be one of: admin, maintain, write, read, custom")
-			return false
-		}
-		access.ProjectSettings = nil
-		access.ProjectTeams = nil
-		access.ProjectVariableSets = nil
-		access.WorkspaceRuns = nil
-		access.WorkspaceSentinelMocks = nil
-		access.WorkspaceStateVersions = nil
-		access.WorkspaceVariables = nil
-		access.WorkspaceCreate = nil
-		access.WorkspaceLocking = nil
-		access.WorkspaceMove = nil
-		access.WorkspaceDelete = nil
-		access.WorkspaceRunTasks = nil
-	} else if hasCustomPermissions || isCustomAccess {
-		if access.Access == nil || *access.Access != "custom" {
-			if !isCustomAccess {
-				jsonapi.WriteError(c, http.StatusConflict, "Conflict", "This grant has a fixed access level. Reopen the grant to see its current access.")
-				return false
-			}
-			if !hasProjectAccessBlock || !hasWorkspaceAccessBlock {
-				jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "Both 'project-access' and 'workspace-access' blocks are required when using custom permissions")
-				return false
-			}
-			// Store the defaults reported by formatTeamProjectAccessResponse before applying the patch.
-			access.ProjectSettings = new("read")
-			access.ProjectTeams = new("none")
-			access.ProjectVariableSets = new("none")
-			access.WorkspaceRuns = new("read")
-			access.WorkspaceSentinelMocks = new("none")
-			access.WorkspaceStateVersions = new("none")
-			access.WorkspaceVariables = new("none")
-			access.WorkspaceCreate = new(false)
-			access.WorkspaceLocking = new(false)
-			access.WorkspaceMove = new(false)
-			access.WorkspaceDelete = new(false)
-			access.WorkspaceRunTasks = new(false)
-		}
-		access.Access = new("custom")
-
-		// Parse custom project access permissions (from nested project-access block)
-		if attrs.ProjectAccess.Settings != nil {
-			settingsVal := *attrs.ProjectAccess.Settings
-			switch settingsVal {
-			case "read", "update", "delete":
-				access.ProjectSettings = &settingsVal
-			default:
-				jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "project-access.settings must be one of: read, update, delete")
-				return false
-			}
-		}
-
-		if attrs.ProjectAccess.Teams != nil {
-			teamsVal := *attrs.ProjectAccess.Teams
-			switch teamsVal {
-			case "none", "read", "manage":
-				access.ProjectTeams = &teamsVal
-			default:
-				jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "project-access.teams must be one of: none, read, manage")
-				return false
-			}
-		}
-
-		if attrs.ProjectAccess.VariableSets != nil {
-			variableSetsVal := *attrs.ProjectAccess.VariableSets
-			switch variableSetsVal {
-			case "none", "read", "write":
-				access.ProjectVariableSets = &variableSetsVal
-			default:
-				jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "project-access.variable-sets must be one of: none, read, write")
-				return false
-			}
-		}
-
-		// Parse custom workspace access permissions (from nested workspace-access block)
-		if attrs.WorkspaceAccess.Runs != nil {
-			runsVal := *attrs.WorkspaceAccess.Runs
-			switch runsVal {
-			case "read", "plan", "apply":
-				access.WorkspaceRuns = &runsVal
-			default:
-				jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "workspace-access.runs must be one of: read, plan, apply")
-				return false
-			}
-		}
-
-		if attrs.WorkspaceAccess.SentinelMocks != nil {
-			sentinelMocksVal := *attrs.WorkspaceAccess.SentinelMocks
-			switch sentinelMocksVal {
-			case "none", "read":
-				access.WorkspaceSentinelMocks = &sentinelMocksVal
-			default:
-				jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "workspace-access.sentinel-mocks must be one of: none, read")
-				return false
-			}
-		}
-
-		if attrs.WorkspaceAccess.StateVersions != nil {
-			stateVersionsVal := *attrs.WorkspaceAccess.StateVersions
-			switch stateVersionsVal {
-			case "none", "read", "read-outputs", "write":
-				access.WorkspaceStateVersions = &stateVersionsVal
-			default:
-				jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "workspace-access.state-versions must be one of: none, read-outputs, read, write")
-				return false
-			}
-		}
-
-		if attrs.WorkspaceAccess.Variables != nil {
-			variablesVal := *attrs.WorkspaceAccess.Variables
-			switch variablesVal {
-			case "none", "read", "write":
-				access.WorkspaceVariables = &variablesVal
-			default:
-				jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "workspace-access.variables must be one of: none, read, write")
-				return false
-			}
-		}
-
-		if attrs.WorkspaceAccess.Create != nil {
-			access.WorkspaceCreate = attrs.WorkspaceAccess.Create
-		}
-
-		if attrs.WorkspaceAccess.Locking != nil {
-			access.WorkspaceLocking = attrs.WorkspaceAccess.Locking
-		}
-
-		if attrs.WorkspaceAccess.Move != nil {
-			access.WorkspaceMove = attrs.WorkspaceAccess.Move
-		}
-
-		if attrs.WorkspaceAccess.Delete != nil {
-			access.WorkspaceDelete = attrs.WorkspaceAccess.Delete
-		}
-
-		if attrs.WorkspaceAccess.RunTasks != nil {
-			access.WorkspaceRunTasks = attrs.WorkspaceAccess.RunTasks
-		}
 	}
 
 	return mayGrantProjectAccess(c, permissions, userID, access)
@@ -1046,7 +729,7 @@ func (h *TeamProjectAccessHandlerV2) DeleteByID(c *gin.Context) {
 	// Verify project exists and user has access
 	project, err := h.projectRepo.GetByID(access.ProjectID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Project not found")
+		jsonapi.WriteLookupError(c, err, "Project not found")
 		return
 	}
 
