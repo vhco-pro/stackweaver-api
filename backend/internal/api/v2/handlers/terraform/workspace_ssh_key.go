@@ -46,7 +46,7 @@ func (r *AssignSSHKeyRequest) PrimaryType() (string, bool) {
 func (h *WorkspaceHandlerV2) AssignSSHKey(c *gin.Context) {
 	workspace, err := h.workspaceRepo.GetByID(c.Param("id"))
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, jsonapi.TitleNotFound, "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 	if !h.authorizeWorkspaceAdmin(c, workspace) {

@@ -40,6 +40,7 @@ type JobHandler struct {
 	templateRepo *repository.AnsibleJobTemplateRepository
 	authService  *auth.Service
 	rbacService  *rbac.Service
+	inventoryQueue
 }
 
 // NewJobHandler creates a new job handler
@@ -385,7 +386,7 @@ func (h *JobHandler) ListByProject(c *gin.Context) {
 	// where the golden harness records what a handler reads for the API reference.
 	var filter repository.JobListFilter
 	var ok bool
-	if filter.TemplateID, ok = optionalUUIDFilter(c, "filter[job-template-id]", c.Query("filter[job-template-id]")); !ok {
+	if filter.TemplateID, ok = jsonapi.OptionalUUIDFilter(c, "filter[job-template-id]", c.Query("filter[job-template-id]")); !ok {
 		return
 	}
 
@@ -408,7 +409,7 @@ func (h *JobHandler) ListByOrganization(c *gin.Context) {
 
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -436,13 +437,13 @@ func (h *JobHandler) ListByOrganization(c *gin.Context) {
 	// handler reads for the API reference.
 	var filter repository.JobListFilter
 	var ok bool
-	if filter.TemplateID, ok = optionalUUIDFilter(c, "filter[job-template-id]", c.Query("filter[job-template-id]")); !ok {
+	if filter.TemplateID, ok = jsonapi.OptionalUUIDFilter(c, "filter[job-template-id]", c.Query("filter[job-template-id]")); !ok {
 		return
 	}
-	if filter.PlaybookID, ok = optionalUUIDFilter(c, "filter[playbook-id]", c.Query("filter[playbook-id]")); !ok {
+	if filter.PlaybookID, ok = jsonapi.OptionalUUIDFilter(c, "filter[playbook-id]", c.Query("filter[playbook-id]")); !ok {
 		return
 	}
-	if filter.ScheduleID, ok = optionalUUIDFilter(c, "filter[schedule-id]", c.Query("filter[schedule-id]")); !ok {
+	if filter.ScheduleID, ok = jsonapi.OptionalUUIDFilter(c, "filter[schedule-id]", c.Query("filter[schedule-id]")); !ok {
 		return
 	}
 
@@ -465,7 +466,7 @@ func (h *JobHandler) GetQueue(c *gin.Context) {
 
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -526,7 +527,7 @@ func (h *JobHandler) LaunchByOrganization(c *gin.Context) {
 	orgName := c.Param("name")
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -656,7 +657,10 @@ func (h *JobHandler) LaunchByOrganization(c *gin.Context) {
 		InventoriesChecked: named,
 	}
 
-	job, err := h.jobService.LaunchJob(context.Background(), input)
+	var job *models.AnsibleJob
+	if !h.launchInTurn(c, inventoryID, func() { job, err = h.jobService.LaunchJob(context.Background(), input) }) {
+		return
+	}
 	// A caller of this route may hold a project key, which cannot list the organization's pools.
 	// A pool the project may not use therefore answers as one that does not exist, without its name.
 	if errors.Is(err, ansible.ErrPoolNotUsable) {
@@ -694,7 +698,7 @@ func (h *JobHandler) Get(c *gin.Context) {
 
 	job, err := h.jobService.GetJob(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Job not found")
+		jsonapi.WriteLookupError(c, err, "Job not found")
 		return
 	}
 
@@ -737,7 +741,7 @@ func (h *JobHandler) Get(c *gin.Context) {
 		doc.Attributes.Placement.ImagePull = placement.WorkItemImagePull(capture)
 	}
 	doc.Attributes.Placement = placement.WithQueue(h.jobService.HostedQueueAt, doc.Attributes.Placement, job.AgentPoolID, job.CreatedAt,
-		job.Status == models.AnsibleJobStatusPending && job.RunnerID == nil)
+		job.Status == models.AnsibleJobStatusPending && job.RunnerID == nil && !slices.Contains(waits, ansible.JobWaitInventoryRefresh))
 	jsonapi.WriteDocument(c, http.StatusOK, doc)
 }
 
@@ -760,11 +764,7 @@ func (h *JobHandler) Cancel(c *gin.Context) {
 
 	existingJob, err := h.jobService.GetJob(id)
 	if err != nil {
-		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			apierror.Internal(c, "Could not read job", err)
-			return
-		}
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Job not found")
+		jsonapi.WriteLookupError(c, err, "Job not found")
 		return
 	}
 
@@ -803,6 +803,11 @@ func (h *JobHandler) Cancel(c *gin.Context) {
 const jobPlaybookDeletedDetail = "Cannot relaunch job: the playbook it ran has been deleted. " +
 	"Launch the job again from another playbook or job template."
 
+// jobPoolDeletedDetail answers a relaunch of a job whose agent pool was deleted: a new launch decides
+// where the job and its credentials go.
+const jobPoolDeletedDetail = "Cannot relaunch job: the agent pool it ran on has been deleted. " +
+	"Start a new launch or Run Command, which chooses a pool."
+
 // Relaunch relaunches a job
 // POST /api/v2/ansible/jobs/:id/actions/relaunch
 func (h *JobHandler) Relaunch(c *gin.Context) {
@@ -822,7 +827,7 @@ func (h *JobHandler) Relaunch(c *gin.Context) {
 
 	existingJob, err := h.jobService.GetJob(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Job not found")
+		jsonapi.WriteLookupError(c, err, "Job not found")
 		return
 	}
 
@@ -882,7 +887,12 @@ func (h *JobHandler) Relaunch(c *gin.Context) {
 
 	createdBy := &user.ID
 
-	job, err := h.jobService.RelaunchJobWithSyncGrant(context.Background(), id, createdBy, syncable, named)
+	var job *models.AnsibleJob
+	if !h.launchInTurn(c, existingJob.InventoryID, func() {
+		job, err = h.jobService.RelaunchJobWithSyncGrant(context.Background(), id, createdBy, syncable, named)
+	}) {
+		return
+	}
 	if freshLaunchRefused(c, err, "") {
 		return
 	}
@@ -916,7 +926,7 @@ func (h *JobHandler) Delete(c *gin.Context) {
 
 	existingJob, err := h.jobService.GetJob(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Job not found")
+		jsonapi.WriteLookupError(c, err, "Job not found")
 		return
 	}
 
@@ -984,7 +994,7 @@ func (h *JobHandler) GetEvents(c *gin.Context) {
 
 	job, err := h.jobService.GetJob(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Job not found")
+		jsonapi.WriteLookupError(c, err, "Job not found")
 		return
 	}
 
@@ -1093,7 +1103,7 @@ func (h *JobHandler) GetOutput(c *gin.Context) {
 
 	job, err := h.jobService.GetJob(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Job not found")
+		jsonapi.WriteLookupError(c, err, "Job not found")
 		return
 	}
 
@@ -1143,7 +1153,7 @@ func (h *JobHandler) LaunchFromTemplate(c *gin.Context) {
 
 	template, err := h.templateRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Template not found")
+		jsonapi.WriteLookupError(c, err, "Template not found")
 		return
 	}
 
@@ -1194,7 +1204,12 @@ func (h *JobHandler) LaunchFromTemplate(c *gin.Context) {
 
 	createdBy := &user.ID
 
-	job, err := h.jobService.LaunchFromTemplateWithOverrides(context.Background(), id, overrides, createdBy)
+	var job *models.AnsibleJob
+	if !h.launchInTurn(c, template.InventoryID, func() {
+		job, err = h.jobService.LaunchFromTemplateWithOverrides(context.Background(), id, overrides, createdBy)
+	}) {
+		return
+	}
 	if errors.Is(err, ansible.ErrLaunchCredentialUse) {
 		refuseCredentialVariables(c, ansible.CheckLaunchVariables(overrides.ExtraVars), attributePointer("extra-vars"))
 		return
@@ -1581,18 +1596,4 @@ func formatEventSummaryResponse(event *models.AnsibleJobEvent) jsonapi.Resource[
 		},
 		Relationships: EventRelationships{Job: jsonapi.ToOne(event.JobID.String(), "ansible-jobs")},
 	}
-}
-
-// optionalUUIDFilter parses the value of the query filter name: nil when it is empty, and a 400
-// written, with ok false, when it is not a UUID.
-func optionalUUIDFilter(c *gin.Context, name, raw string) (*uuid.UUID, bool) {
-	if raw == "" {
-		return nil, true
-	}
-	id, err := uuid.Parse(raw)
-	if err != nil {
-		jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "Invalid "+name+": must be a UUID")
-		return nil, false
-	}
-	return &id, true
 }

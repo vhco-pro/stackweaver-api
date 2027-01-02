@@ -142,7 +142,7 @@ func (h *WorkItemHandler) withholdRunOutput(c *gin.Context, orgID uuid.UUID, org
 func (h *WorkItemHandler) List(c *gin.Context) {
 	org, err := h.orgRepo.GetByName(c.Param("name"))
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 	if !h.member(c, org.ID, func() {

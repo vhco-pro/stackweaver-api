@@ -120,7 +120,7 @@ func (h *IdentityBindingHandler) ListOrganization(c *gin.Context) {
 	}
 	org, err := h.orgRepo.GetByName(c.Param("name"))
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 	if !h.access(c, org.ID, false, "Organization not found") {
@@ -276,7 +276,7 @@ func (h *IdentityBindingHandler) pool(c *gin.Context) (*models.AgentPool, bool) 
 	// Hosted pools offer no binding: their jobs use the platform identity (D8, D9).
 	pool, err := h.poolRepo.GetCustomerByID(id, false)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Agent pool not found")
+		jsonapi.WriteLookupError(c, err, "Agent pool not found")
 		return nil, false
 	}
 	return pool, true

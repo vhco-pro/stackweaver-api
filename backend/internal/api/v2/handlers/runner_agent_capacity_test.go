@@ -11,6 +11,7 @@
 package handlers
 
 import (
+	"net/http"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/michielvha/stackweaver/core/dbtest/testschema"
 	"github.com/michielvha/stackweaver/core/models"
 	"github.com/michielvha/stackweaver/core/repository"
+	"github.com/michielvha/stackweaver/core/runnercontract"
 	"gorm.io/gorm"
 )
 
@@ -166,6 +168,73 @@ func TestFindPendingJobs_CapacityCapsOffering(t *testing.T) {
 	if offered[0].JobID != firstJobID {
 		t.Fatalf("expected the SAME held job re-offered (%s), got %s - a different job means capacity was exceeded",
 			firstJobID, offered[0].JobID)
+	}
+}
+
+// Work that cannot be started does not keep a launcher's only place: the newer job is offered, and the
+// refused one is given back by the offer and by a refused start alike.
+func TestFindPendingJobs_RefusedWorkGivesItsPlaceBack(t *testing.T) {
+	f := setupAgentPrepFixture(t)
+	h := newOfferingHandler(f.db)
+	launcher := newAnsibleAgent(t, f.db, f.orgA, f.poolA, "refused-"+uuid.NewString()[:8])
+	refused, refusedToo, newer := seedPendingAnsibleJob(t, h, f.poolA), seedPendingAnsibleJob(t, h, f.poolA), seedPendingAnsibleJob(t, h, f.poolA)
+	holder := func(id uuid.UUID) *uuid.UUID {
+		t.Helper()
+		var job models.AnsibleJob
+		if err := f.db.Select("runner_id").First(&job, "id = ?", id).Error; err != nil {
+			t.Fatal(err)
+		}
+		return job.RunnerID
+	}
+	// An invalid attempt counter is refused by every offer and start.
+	if err := f.db.Model(&models.AnsibleJob{}).Where("id = ?", refused).
+		Updates(map[string]any{"attempt": -1, "created_at": time.Now().Add(-time.Hour), "runner_id": launcher.ID}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	if err := f.db.Model(&models.AnsibleJob{}).Where("id = ?", refusedToo).
+		Updates(map[string]any{"attempt": -1, "created_at": time.Now().Add(-time.Hour)}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	offered, err := h.findPendingJobsForRunner(t.Context(), launcher, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(offered) != 1 || offered[0].JobID != newer.String() {
+		t.Errorf("offered %+v, want only the newer job %s", offered, newer)
+	}
+	for _, id := range []uuid.UUID{refused, refusedToo} {
+		if got := holder(id); got != nil {
+			t.Errorf("refused job %s is still reserved by %s after the offer", id, got)
+		}
+	}
+
+	if err := f.db.Model(&models.AnsibleJob{}).Where("id = ?", refused).Update("runner_id", f.runnerA1.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	claims, _ := f.attemptRouter()
+	rec := runnerDo(t, claims, "a1", http.MethodPost, "/api/v2/runner/jobs/"+refused.String()+"/start",
+		runnercontract.JobStartRequest{RunnerID: f.runnerA1.ID.String(), Attempt: 1})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("starting the refused job = %d %s, want 409", rec.Code, rec.Body)
+	}
+	if got := holder(refused); got != nil {
+		t.Errorf("the refused job is still reserved by %s after its start", got)
+	}
+
+	// A late start of an earlier attempt is refused and leaves the reservation for the next one.
+	if err := f.db.Model(&models.AnsibleJob{}).Where("id = ?", refused).
+		Updates(map[string]any{"runner_id": f.runnerA1.ID, "attempt": 1}).Error; err != nil {
+		t.Fatal(err)
+	}
+	rec = runnerDo(t, claims, "a1", http.MethodPost, "/api/v2/runner/jobs/"+refused.String()+"/start",
+		runnercontract.JobStartRequest{RunnerID: f.runnerA1.ID.String(), Attempt: 1})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("starting an earlier attempt = %d %s, want 409", rec.Code, rec.Body)
+	}
+	if got := holder(refused); got == nil || *got != f.runnerA1.ID {
+		t.Errorf("the reservation for the next attempt is held by %v, want %s", got, f.runnerA1.ID)
 	}
 }
 

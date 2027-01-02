@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/michielvha/stackweaver/backend/internal/api/keyqueue"
 	v2routes "github.com/michielvha/stackweaver/backend/internal/api/v2/routes"
 	"github.com/michielvha/stackweaver/backend/internal/services/apikey"
 	"github.com/michielvha/stackweaver/core/models"
@@ -114,7 +115,9 @@ func (f *reportFixture) reports() map[string]*http.Request {
 // connection of the API, everything else is served, and each accepted report is stored once.
 func TestKeyQueue_JobReports(t *testing.T) {
 	t.Run("the reports of a job wait in memory", func(t *testing.T) {
-		queues := v2routes.NewKeyQueues()
+		// Give both settling steps and the probes room to run while the fixture holds the lock.
+		// The refusal tests exercise the report deadline separately.
+		queues := v2routes.KeyQueues{JobReports: keyqueue.New("job report", keyqueue.Options{Timeout: 3 * settleTime})}
 		f := newReportFixture(t, queues)
 		release := f.holdCounter(t, f.job)
 		// A placement without output can finish while the counter is held. Put an event at the
@@ -146,23 +149,18 @@ func TestKeyQueue_JobReports(t *testing.T) {
 		var accepted, placements []string
 		var outputBytes int64
 		for _, a := range append(first(), wait()...) {
-			switch a.Code {
-			case http.StatusOK:
-				if strings.HasPrefix(a.marker, "placement") {
-					placements = append(placements, a.marker)
-					continue
-				}
-				accepted = append(accepted, a.marker)
-				if a.marker[:6] == "output" {
-					outputBytes += int64(len(a.marker))
-				}
-			case http.StatusTooManyRequests:
-			default:
-				t.Errorf("report %s answered %d: %s", a.marker, a.Code, a.Body)
+			if a.Code != http.StatusOK {
+				t.Errorf("report %s answered %d, want 200: %s", a.marker, a.Code, a.Body)
+				continue
 			}
-		}
-		if len(accepted) == 0 {
-			t.Fatal("no report was accepted")
+			if strings.HasPrefix(a.marker, "placement") {
+				placements = append(placements, a.marker)
+				continue
+			}
+			accepted = append(accepted, a.marker)
+			if strings.HasPrefix(a.marker, "output") {
+				outputBytes += int64(len(a.marker))
+			}
 		}
 		f.stored(t, accepted, outputBytes)
 		var job models.AnsibleJob

@@ -129,14 +129,12 @@
     "data": {
       "attributes": {
         "access": "custom",
-        "permissions": {
-          "run-tasks": false,
-          "runs": "apply",
-          "sentinel-mocks": "none",
-          "state-versions": "read-outputs",
-          "variables": "write",
-          "workspace-locking": true
-        }
+        "run-tasks": false,
+        "runs": "apply",
+        "sentinel-mocks": "none",
+        "state-versions": "read-outputs",
+        "variables": "write",
+        "workspace-locking": true
       },
       "id": "\u003cuuid\u003e",
       "links": {

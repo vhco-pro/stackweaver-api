@@ -254,6 +254,43 @@ func TestCacheDescriptor_AnsibleJobResolvesItsRequirements(t *testing.T) {
 	}
 }
 
+// An unpinned requirement takes the newest version, not the one cached last: another job that pins an
+// older version must not take this one back to it.
+func TestCacheDescriptor_UnpinnedRequirementTakesTheNewestVersion(t *testing.T) {
+	f := setupAgentPrepFixture(t)
+	store := newSnapshotStore()
+	r, svc := f.cacheRouter(t, store)
+	const commit = "@0123456789abcdef0123456789abcdef01234567"
+	at := time.Now().Add(-48 * time.Hour)
+	seed := func(kind, name, version string) string {
+		at = at.Add(time.Hour)
+		return f.seedNamedCacheEntry(t, store, f.orgA, kind, name, version, "", []byte(name+version), at).SHA256
+	}
+	general := seed("collection", "community.general", "10.1.0")
+	seed("collection", "community.general", "9.4.0")
+	seed("collection", "community.general", "11.0.0-beta1")
+	posix := seed("collection", "ansible.posix", "1.6.2")
+	seed("collection", "ansible.posix", "2.0.0")
+	role := seed("role", "geerlingguy.pip", "v3.10.0"+commit)
+	seed("role", "geerlingguy.pip", "3.9.0"+commit)
+	seed("role", "geerlingguy.pip", "main"+commit)
+
+	now := time.Now()
+	pb := f.seedPlaybook(t, playbookSpec{cachedAt: &now, commit: "abc"})
+	reqs := "collections:\n  - community.general\n  - name: ansible.posix\n    version: '>=1.5.0,<2.0.0'\nroles:\n  - name: geerlingguy.pip\n"
+	f.publishFixtureSnapshot(t, pb, store, gzTar(t, map[string]string{"site.yml": "", "requirements.yml": reqs}))
+	job := f.seedSnapshotJob(t, pb, f.runnerA1)
+	code, tok := f.mintJobToken(t, r, svc, "a1", job.ID.String(), "job")
+	if code != http.StatusOK {
+		t.Fatalf("mint: %d", code)
+	}
+	want := []string{general, posix, role}
+	slices.Sort(want)
+	if got := descriptorShas(tok.Cache); !slices.Equal(got, want) {
+		t.Errorf("the job's cache descriptor = %+v, want community.general 10.1.0, ansible.posix 1.6.2 and geerlingguy.pip v3.10.0", tok.Cache)
+	}
+}
+
 // The descriptor reads the requirements files the executor installs (#1458): every one of the
 // repository root, or those beside a playbook in a subdirectory when the root has none.
 func TestCacheDescriptor_AnsibleRequirementsBesideANestedPlaybook(t *testing.T) {

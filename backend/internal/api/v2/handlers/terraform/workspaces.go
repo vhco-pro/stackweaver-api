@@ -314,6 +314,9 @@ func (h *WorkspaceHandlerV2) saveWorkspace(c *gin.Context, loaded, workspace *mo
 		if err := repository.NewTagBindingRepository(tx).ReplaceForWorkspace(workspace.ID, tags); err != nil {
 			return fmt.Errorf("replacing the workspace's tag bindings: %w", err)
 		}
+		if !create {
+			recordTagBindingKeys(changes, tags)
+		}
 		return nil
 	}
 	err := h.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
@@ -344,6 +347,7 @@ func (h *WorkspaceHandlerV2) saveWorkspace(c *gin.Context, loaded, workspace *mo
 			}
 			return replaceTags(tx)
 		}
+		recordWorkspaceSettingsChanges(changes, loaded, workspace)
 		if vcsUpdate == nil {
 			if err := repo.Update(loaded, workspace, writeAssignment, decidesVCS); err != nil {
 				return err
@@ -1636,7 +1640,7 @@ func (h *WorkspaceHandlerV2) workspaceFleetScope(c *gin.Context) (repository.Rea
 	ctx := c.Request.Context()
 	org, err := h.orgRepo.WithContext(ctx).GetByName(c.Param("name"))
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return repository.ReadScope{}, uuid.Nil, false
 	}
 	user, err := h.authService.GetUserFromContext(c)
@@ -1938,13 +1942,16 @@ func (h *WorkspaceHandlerV2) GetByOrganizationAndName(c *gin.Context) {
 	}, true)
 }
 
+// workspaceLookup finds the workspace a route names with the repository it is given.
+type workspaceLookup func(*repository.WorkspaceRepository) (*models.Workspace, error)
+
 // showWorkspace reads the workspace, its authorization and its tags from one snapshot.
 // The transaction can materialize state so the same read sees the outputs it creates.
-func (h *WorkspaceHandlerV2) showWorkspace(c *gin.Context, lookup func(*repository.WorkspaceRepository) (*models.Workspace, error), byName bool) {
+func (h *WorkspaceHandlerV2) showWorkspace(c *gin.Context, lookup workspaceLookup, byName bool) {
 	if _, _, recovery := stateRecoveryIdentity(c); recovery {
 		workspace, err := lookup(h.workspaceRepo)
 		if err != nil {
-			writeWorkspaceLookupError(c, err, byName)
+			h.writeWorkspaceReadError(c, err, lookup)
 			return
 		}
 		h.serveRecoveryWorkspace(c, workspace, "show")
@@ -1976,12 +1983,36 @@ func (h *WorkspaceHandlerV2) showWorkspace(c *gin.Context, lookup func(*reposito
 	}
 }
 
-func writeWorkspaceLookupError(c *gin.Context, err error, byName bool) {
-	if byName {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+// writeWorkspaceReadError answers a failed read of one workspace. A workspace that exists and whose
+// associations could not be read is an unavailable one only to a caller who may read it: to anyone else
+// that answer would say that the workspace exists.
+func (h *WorkspaceHandlerV2) writeWorkspaceReadError(c *gin.Context, err error, lookup workspaceLookup) {
+	const missing = "Workspace not found"
+	if jsonapi.LookupNamesNoRecord(err) {
+		jsonapi.WriteLookupError(c, err, missing)
 		return
 	}
-	jsonapi.WriteLookupError(c, err, "Workspace not found")
+	row, rowErr := lookup(h.workspaceRepo.OwnRow())
+	if rowErr != nil {
+		jsonapi.WriteLookupError(c, rowErr, missing)
+		return
+	}
+	user, userErr := h.authService.GetUserFromContext(c)
+	if userErr != nil {
+		jsonapi.WriteError(c, http.StatusUnauthorized, "Unauthorized", "Authentication required")
+		return
+	}
+	readable, accessErr := h.workspaceReadAllowed(c, user.ID, row)
+	if accessErr == nil && !readable {
+		readable, accessErr = h.rbacService.CheckRunPermission(c.Request.Context(), user.ID, row.ID, row.ProjectID, "plan")
+	}
+	// An access check that fails as well proves nothing. A 404 would tell a caller with access, such as
+	// Terraform, that the workspace was deleted.
+	if accessErr == nil && !readable {
+		jsonapi.WriteError(c, http.StatusNotFound, jsonapi.TitleNotFound, missing)
+		return
+	}
+	jsonapi.WriteLookupError(c, err, missing)
 }
 
 func retryableWorkspaceRead(err error) bool {
@@ -1989,7 +2020,7 @@ func retryableWorkspaceRead(err error) bool {
 	return errors.As(err, &pg) && (pg.Code == "40001" || pg.Code == "40P01")
 }
 
-func (h *WorkspaceHandlerV2) readWorkspaceSnapshot(c *gin.Context, lookup func(*repository.WorkspaceRepository) (*models.Workspace, error), byName, retryProjection bool) (jsonapi.Document, *models.StateVersion, error) {
+func (h *WorkspaceHandlerV2) readWorkspaceSnapshot(c *gin.Context, lookup workspaceLookup, byName, retryProjection bool) (jsonapi.Document, *models.StateVersion, error) {
 	request := c.Request
 	ctx, release := rbac.WithLookupMemo(request.Context())
 	defer release()
@@ -1998,7 +2029,10 @@ func (h *WorkspaceHandlerV2) readWorkspaceSnapshot(c *gin.Context, lookup func(*
 
 	var doc jsonapi.Document
 	var version *models.StateVersion
+	var lookupErr error
+	started := false
 	err := h.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		started = true
 		handler := *h
 		handler.db = tx
 		handler.authService = auth.NewService(repository.NewUserRepository(tx))
@@ -2008,11 +2042,11 @@ func (h *WorkspaceHandlerV2) readWorkspaceSnapshot(c *gin.Context, lookup func(*
 		handler.rbacService = h.rbacService.On(tx)
 		workspace, err := lookup(repository.NewWorkspaceRepository(tx))
 		if err != nil {
-			if (byName || retryProjection) && retryableWorkspaceRead(err) {
+			if retryProjection && retryableWorkspaceRead(err) {
 				return err
 			}
-			writeWorkspaceLookupError(c, err, byName)
-			return nil
+			lookupErr = err
+			return err
 		}
 		if byName && !handler.knownToCaller(c, workspace) {
 			return nil
@@ -2020,6 +2054,14 @@ func (h *WorkspaceHandlerV2) readWorkspaceSnapshot(c *gin.Context, lookup func(*
 		doc, version, err = handler.workspaceReadDocument(c, workspace, retryProjection)
 		return err
 	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
+	if !started {
+		lookupErr = err
+	}
+	if lookupErr != nil {
+		// A failed query aborts the transaction, so access is judged outside it.
+		h.writeWorkspaceReadError(c, lookupErr, lookup)
+		return doc, nil, nil
+	}
 	return doc, version, err
 }
 
@@ -2030,7 +2072,7 @@ func (h *WorkspaceHandlerV2) Create(c *gin.Context) {
 
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -2375,7 +2417,7 @@ func (h *WorkspaceHandlerV2) Update(c *gin.Context) {
 
 	workspace, err := h.workspaceRepo.GetByOrganizationAndName(orgName, workspaceName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 	if !h.knownToCaller(c, workspace) {
@@ -2406,7 +2448,7 @@ func (h *WorkspaceHandlerV2) Update(c *gin.Context) {
 	// Get organization for validation
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -2427,19 +2469,44 @@ func (h *WorkspaceHandlerV2) Update(c *gin.Context) {
 		h.maybeRegisterADOWebhook(storedVCSConnection(h.vcsConnectionRepo, workspace), workspace.VCSRepository)
 	}
 
-	// Record the committed update on the organization resolved before it, as today only when
-	// something changed.
-	if update.vcs == nil && len(update.changes) > 0 {
-		if h.recorder != nil {
-			wsID := workspace.ID
-			ev := audit.ResourceEvent("update", "workspace", wsID, workspace.Name, update.changes, audit.Scope{OrganizationID: &org.ID, ProjectID: &workspace.ProjectID, WorkspaceID: &wsID}, audit.RequestMeta(c))
-			if err := h.recorder.Record(c.Request.Context(), ev); err != nil {
-				audit.ReportWriteFailure(c.Request.Context(), "update workspace", err)
-			}
-		}
-	}
+	h.recordWorkspaceUpdate(c, workspace, &org.ID, update)
 
 	h.writeWorkspaceMutationResponse(c, http.StatusOK, workspace, false)
+}
+
+// recordWorkspaceUpdate records a committed non-VCS edit. saveWorkspace records VCS edits in their transaction.
+func (h *WorkspaceHandlerV2) recordWorkspaceUpdate(c *gin.Context, workspace *models.Workspace, orgID *uuid.UUID, update *workspaceUpdate) {
+	if update.vcs != nil || len(update.changes) == 0 || h.recorder == nil {
+		return
+	}
+	wsID := workspace.ID
+	ev := audit.ResourceEvent("update", "workspace", wsID, workspace.Name, update.changes, audit.Scope{
+		OrganizationID: orgID, ProjectID: &workspace.ProjectID, WorkspaceID: &wsID,
+	}, audit.RequestMeta(c))
+	if err := h.recorder.Record(c.Request.Context(), ev); err != nil {
+		audit.ReportWriteFailure(c.Request.Context(), "update workspace", err)
+	}
+}
+
+func recordWorkspaceSettingsChanges(changes map[string]any, before, after *models.Workspace) {
+	if !sameUUID(before.IdentityBindingID, after.IdentityBindingID) {
+		changes["identity_binding_id"] = levelrefs.UUIDString(after.IdentityBindingID)
+	}
+	if !sameUUID(before.RunImageID, after.RunImageID) {
+		changes["run_image_id"] = levelrefs.UUIDString(after.RunImageID)
+	}
+	if before.StatePublicationProfile != after.StatePublicationProfile {
+		changes["state_publication_profile"] = after.StatePublicationProfile
+	}
+}
+
+func recordTagBindingKeys(changes map[string]any, bindings []models.TagBinding) {
+	keys := make([]string, 0, len(bindings))
+	for _, binding := range bindings {
+		keys = append(keys, binding.Key)
+	}
+	slices.Sort(keys)
+	changes["tag_binding_keys"] = slices.Compact(keys)
 }
 
 func (h *WorkspaceHandlerV2) applyNamedWorkspaceUpdate(c *gin.Context, workspace *models.Workspace, req *UpdateWorkspaceRequestV2, org *models.Organization, before *workspaceTarget) *workspaceUpdate {
@@ -2660,14 +2727,14 @@ func (h *WorkspaceHandlerV2) deleteByName(c *gin.Context, safe bool) {
 
 	workspace, err := h.workspaceRepo.GetByOrganizationAndName(orgName, workspaceName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 
 	// Get organization for validation and activity logging
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -2767,7 +2834,7 @@ func (h *WorkspaceHandlerV2) DeleteByID(c *gin.Context) {
 	id := c.Param("id")
 	workspace, err := h.workspaceRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 
@@ -2892,7 +2959,7 @@ func (h *WorkspaceHandlerV2) SafeDeleteByID(c *gin.Context) {
 	id := c.Param("id")
 	workspace, err := h.workspaceRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 
@@ -2936,7 +3003,7 @@ func (h *WorkspaceHandlerV2) Lock(c *gin.Context) {
 
 	workspace, err := h.workspaceRepo.GetByID(workspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 
@@ -3003,7 +3070,7 @@ func (h *WorkspaceHandlerV2) Unlock(c *gin.Context) {
 
 	workspace, err := h.workspaceRepo.GetByID(workspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 
@@ -3069,7 +3136,7 @@ func (h *WorkspaceHandlerV2) ForceUnlock(c *gin.Context) {
 
 	workspace, err := h.workspaceRepo.GetByID(workspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 
@@ -3130,7 +3197,7 @@ func (h *WorkspaceHandlerV2) UpdateByID(c *gin.Context) {
 
 	workspace, err := h.workspaceRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 	if !h.knownToCaller(c, workspace) {
@@ -3171,17 +3238,15 @@ func (h *WorkspaceHandlerV2) UpdateByID(c *gin.Context) {
 	if !h.checkIdentityBindingOffered(c, workspace, &before) {
 		return
 	}
-	changes := map[string]any{}
-	if req.Data.Attributes.AutoQueueRuns == nil && linksFirstRepository(workspace, update.vcs) {
-		changes["auto_queue_runs"] = true
-	}
-	if !h.saveWorkspace(c, &loaded, workspace, update.writeAssignment, update.decidesVCS, update.checkPool, update.vcs, changes, req.tagBindings()) {
+	if !h.saveWorkspace(c, &loaded, workspace, update.writeAssignment, update.decidesVCS, update.checkPool, update.vcs, update.changes, req.tagBindings()) {
 		return
 	}
 
 	if update.linksRepository() {
 		h.maybeRegisterADOWebhook(storedVCSConnection(h.vcsConnectionRepo, workspace), workspace.VCSRepository)
 	}
+
+	h.recordWorkspaceUpdate(c, workspace, workspace.OrganizationID, update)
 
 	h.writeWorkspaceMutationResponse(c, http.StatusOK, workspace, true)
 }

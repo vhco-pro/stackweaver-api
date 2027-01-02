@@ -3,6 +3,7 @@
 package handlers
 
 import (
+	"archive/zip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -128,7 +129,7 @@ func (h *RegistryProviderPublishingHandler) PublishProviderPlatform(c *gin.Conte
 
 	org, err := h.orgRepo.GetByName(c.Param("name"))
 	if err != nil {
-		regProvErr(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -142,12 +143,13 @@ func (h *RegistryProviderPublishingHandler) PublishProviderPlatform(c *gin.Conte
 
 	provider, err := h.providerRepo.GetByComposite(org.ID, c.Param("registry_name"), c.Param("namespace"), c.Param("provider_name"))
 	if err != nil {
-		regProvErr(c, http.StatusNotFound, "Not Found", "Registry provider not found")
+		jsonapi.WriteLookupError(c, err, "Registry provider not found")
 		return
 	}
 
+	// Validated as it was sent: the validator allows one leading v, and a second one must not pass.
 	version := registry.NormalizeVersion(c.Param("version"))
-	if err := registry.ValidateSemanticVersion(version); err != nil {
+	if err := registry.ValidateSemanticVersion(c.Param("version")); err != nil {
 		providerPublishFieldError(c, http.StatusUnprocessableEntity, "version", err.Error())
 		return
 	}
@@ -253,6 +255,10 @@ func (h *RegistryProviderPublishingHandler) PublishProviderPlatform(c *gin.Conte
 	if !shasumsListsBinary(shasumsBytes, shasum, filename) {
 		providerPublishFieldError(c, http.StatusUnprocessableEntity, "file",
 			fmt.Sprintf("SHA256SUMS must list the uploaded archive once with its exact filename and checksum (%s  %s)", shasum, filename))
+		return
+	}
+	if !readsAsZip(file) {
+		providerPublishFieldError(c, http.StatusUnprocessableEntity, "file", "file must be the zip archive of the provider")
 		return
 	}
 
@@ -448,6 +454,21 @@ func readUpload(fh *multipart.FileHeader) ([]byte, error) {
 		}
 	}()
 	return io.ReadAll(f)
+}
+
+// readsAsZip reports whether the upload opens as the archive a provider is installed from.
+func readsAsZip(fh *multipart.FileHeader) bool {
+	f, err := fh.Open()
+	if err != nil {
+		return false
+	}
+	defer func() {
+		if cerr := f.Close(); cerr != nil {
+			logger.Warnf("closing upload: %v", cerr)
+		}
+	}()
+	_, err = zip.NewReader(f, fh.Size)
+	return err == nil
 }
 
 // hashUpload streams an uploaded file through SHA-256 without buffering it, returning the

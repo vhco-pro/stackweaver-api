@@ -119,4 +119,40 @@ func TestModuleRepositoryIdentityAPI(t *testing.T) {
 			}
 		})
 	}
+
+	for _, step := range []struct {
+		label, description, repository string
+		auto                           bool
+		attrs                          map[string]any
+		status                         int
+		actor                          uuid.UUID
+	}{
+		{"stop publishing from tags", "Network", "acme/old", false, map[string]any{"auto_publish_tags": false}, 200, owner.ID},
+		{"clear the description", "", "acme/old", true, map[string]any{"description": ""}, 200, owner.ID},
+		{"change both", "Corrected", "acme/old", false, map[string]any{"description": "Corrected", "auto_publish_tags": false}, 200, owner.ID},
+		{"change both with the same connection", "Corrected", "acme/old", false, map[string]any{"description": "Corrected", "auto_publish_tags": false, "vcs_connection_id": conn.ID}, 200, owner.ID},
+		{"change both with the repository", "Corrected", "acme/switch", false, map[string]any{"description": "Corrected", "auto_publish_tags": false, "vcs_repository": "acme/switch"}, 200, owner.ID},
+		{"keep both when neither is sent", "Network", "acme/old", true, map[string]any{}, 200, owner.ID},
+		{"refuse a null description", "Network", "acme/old", true, map[string]any{"description": nil}, 400, owner.ID},
+		{"refuse a null tag setting", "Network", "acme/old", true, map[string]any{"auto_publish_tags": nil}, 400, owner.ID},
+		{"save nothing when the repository is refused", "Network", "acme/old", true, map[string]any{"description": "Corrected", "vcs_repository": "acme/missing"}, 422, owner.ID},
+		{"save nothing without manage modules", "Network", "acme/old", true, map[string]any{"description": "Corrected"}, 403, member.ID},
+	} {
+		t.Run(step.label, func(t *testing.T) {
+			seed(t)
+			require.NoError(t, db.Model(&module).Updates(map[string]any{"description": "Network", "auto_publish_tags": true}).Error)
+			status, raw := storedAsSentCall(t, router, http.MethodPatch, path, step.actor, storedAsSentDocument(t, "registry-modules", step.attrs))
+			require.Equal(t, step.status, status, "%s", raw)
+			var stored models.Module
+			require.NoError(t, db.Take(&stored, "id = ?", module.ID).Error)
+			require.Equal(t, step.description, stored.Description)
+			require.Equal(t, step.auto, stored.AutoPublishTags)
+			require.Equal(t, step.repository, stored.VCSRepository)
+			if step.status == http.StatusOK {
+				_, attrs := storedAsSentResource(t, raw)
+				require.Equal(t, step.description, attrs["description"])
+				require.Equal(t, step.auto, attrs["auto_publish_tags"])
+			}
+		})
+	}
 }

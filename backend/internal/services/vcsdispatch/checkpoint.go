@@ -136,7 +136,8 @@ func (d *Dispatcher) advance(ctx context.Context, claim *Claim, t *Target, c *Pu
 		if err != nil {
 			return false, err
 		}
-		if change.Relation == vcs.RelationBehind && !d.wentBack(ctx, t.Connection, c) {
+		if change.Relation == vcs.RelationBehind && !d.wentBack(ctx, t.Connection, c) ||
+			change.Relation == vcs.RelationDiverged && d.replaced(ctx, t.Connection, c, cp.Commit) {
 			t.NewerCommit = cp.Commit
 			return true, nil
 		}
@@ -164,6 +165,27 @@ func (d *Dispatcher) wentBack(ctx context.Context, conn models.VCSConnection, c 
 		logger.Warnf("Push to %s@%s: reading the head of the branch: %v", c.Repository, c.Branch, err)
 	}
 	return err == nil && head == c.Commit
+}
+
+// replaced reports whether the branch is known to hold the commit handled last and no longer the delivered
+// one: a force push replaced the delivered commit, and its delivery came late.
+func (d *Dispatcher) replaced(ctx context.Context, conn models.VCSConnection, c *PushChange, last string) bool {
+	head, err := d.headOf(ctx, &conn, c.Repository, c.Branch)
+	holds := func(commit string) bool {
+		if err != nil || commit == head {
+			return err == nil
+		}
+		var change *vcs.Comparison
+		if change, err = d.compare(ctx, conn, c.Repository, commit, head); err != nil {
+			return false
+		}
+		return change.Relation == vcs.RelationAhead || change.Relation == vcs.RelationIdentical
+	}
+	late := !holds(c.Commit) && holds(last)
+	if err != nil {
+		logger.Warnf("Push to %s@%s: finding whether the branch still holds %s: %v", c.Repository, c.Branch, c.Commit, err)
+	}
+	return late && err == nil
 }
 
 // filesSince is what the branch changed from base to the delivered commit. A list that cannot be read

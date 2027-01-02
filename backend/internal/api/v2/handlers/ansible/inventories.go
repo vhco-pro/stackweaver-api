@@ -46,6 +46,7 @@ type InventoryHandler struct {
 	levelRefs         *levelrefs.Checker
 	// deletes queues the deletes of an inventory by its ID (SetDeleteQueue).
 	deletes *keyqueue.Queue
+	inventoryQueue
 }
 
 // SetDeleteQueue makes the deletes of one inventory wait for each other in q, so that they hold one
@@ -362,14 +363,16 @@ type UpdateInventoryRequest struct {
 		ID         string `json:"id,omitempty" doc:"On PATCH, a nonempty ID must identify the resource selected by the URL."`
 		Type       string `json:"type"`
 		Attributes struct {
-			Name            *string                    `json:"name"`
-			Description     *string                    `json:"description"`
-			Source          *string                    `json:"source"`
-			Variables       *models.InventoryVariables `json:"variables"`
-			VCSRepositoryID jsonapi.NotNull[string]    `json:"vcs-repository-id,omitempty"`
-			VCSRepository   *string                    `json:"vcs-repository"`
-			VCSBranch       *string                    `json:"vcs-branch"`
-			InventoryPath   *string                    `json:"inventory-path"`
+			Name        *string                    `json:"name"`
+			Description *string                    `json:"description"`
+			Source      *string                    `json:"source"`
+			Variables   *models.InventoryVariables `json:"variables"`
+			// ExpectedVariables are the variables the caller read before it changed them.
+			ExpectedVariables *models.InventoryVariables `json:"expected-variables,omitempty" doc:"The variables the edit started from, as a read returned them. When the inventory has other variables by now, the request answers 409 and saves nothing, because variables replaces them all. Absent or null compares nothing."`
+			VCSRepositoryID   jsonapi.NotNull[string]    `json:"vcs-repository-id,omitempty"`
+			VCSRepository     *string                    `json:"vcs-repository"`
+			VCSBranch         *string                    `json:"vcs-branch"`
+			InventoryPath     *string                    `json:"inventory-path"`
 			// Constructed inventory fields
 			SourceVars              *string                   `json:"source-vars"`
 			ConstructedLimit        *string                   `json:"constructed-limit"`
@@ -402,7 +405,7 @@ func (h *InventoryHandler) List(c *gin.Context) {
 	orgName := c.Param("name")
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -446,7 +449,7 @@ func (h *InventoryHandler) Create(c *gin.Context) {
 	orgName := c.Param("name")
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -721,7 +724,7 @@ func (h *InventoryHandler) Get(c *gin.Context) {
 
 	inventory, err := h.inventoryService.GetInventory(c.Request.Context(), id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Inventory not found")
+		jsonapi.WriteLookupError(c, err, "Inventory not found")
 		return
 	}
 
@@ -844,7 +847,7 @@ func (h *InventoryHandler) Update(c *gin.Context) {
 	}
 	rbacInventory, err := h.inventoryRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Inventory not found")
+		jsonapi.WriteLookupError(c, err, "Inventory not found")
 		return
 	}
 	if !h.mayEdit(c, user.ID, rbacInventory) {
@@ -954,6 +957,7 @@ func (h *InventoryHandler) Update(c *gin.Context) {
 		}
 	}
 	var repositoryEdit ansible.InventoryEdit
+	saveIdentity := func(*models.AnsibleInventory) {} // what the provider said of the repository, for an accepted edit
 	if vcsConnectionID != nil || attrs.VCSRepository != nil || attrs.VCSRepositoryID.Present || connection.Clears() {
 		repositoryEdit.VCSBefore = rbacInventory
 	}
@@ -981,7 +985,7 @@ func (h *InventoryHandler) Update(c *gin.Context) {
 			}
 			if repositoryEdit.VCSBinding == nil && after.VCSRepositoryID != nil {
 				tracked = &defaultBranchBinding{
-					db: h.vcsConnectionRepo.DB(), resource: &models.AnsibleInventory{}, id: after.ID,
+					db: h.vcsConnectionRepo.DB(), resource: &models.AnsibleInventory{}, id: after.ID, later: true,
 					binding: vcs.RepositoryBinding{ID: after.VCSRepositoryID, ConfiguredName: name, CurrentName: after.VCSRepositoryCurrent},
 				}
 			}
@@ -992,6 +996,13 @@ func (h *InventoryHandler) Update(c *gin.Context) {
 			attrs.VCSBranch, after.VCSBranch = &branch, branch
 			if tracked != nil {
 				after.VCSRepositoryCurrent = &checkedName
+				saveIdentity = func(saved *models.AnsibleInventory) {
+					if err := tracked.record(c.Request.Context()); err != nil {
+						logger.Warnf("Saving the repository identity of inventory %s: %v", saved.ID, err)
+					} else if stored, err := h.inventoryRepo.GetByID(saved.ID); err == nil {
+						saved.VCSRepositoryCurrent, saved.VCSRepositoryStatus = stored.VCSRepositoryCurrent, stored.VCSRepositoryStatus
+					}
+				}
 			}
 		}
 		if !validateGitSource(c, conn, after.VCSRepository, after.VCSBranch) {
@@ -1003,7 +1014,8 @@ func (h *InventoryHandler) Update(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
-	inventory, err := h.updateInventory(ctx, id, vcsConnectionID, &req, ansible.IdentityChange{Set: identitySet, ID: identityID}, ansible.InventoryEdit{
+	edit := ansible.InventoryEdit{
+		VariablesBefore:         req.Data.Attributes.ExpectedVariables,
 		ClearVCSConnection:      connection.Clears(),
 		SourceVars:              req.Data.Attributes.SourceVars,
 		ConstructedLimit:        req.Data.Attributes.ConstructedLimit,
@@ -1021,7 +1033,17 @@ func (h *InventoryHandler) Update(c *gin.Context) {
 			}
 			return nil
 		},
-	}, launchRefresh, credential, repositoryEdit)
+		AuthorizeBuildEdit: buildCheck(c, h.authService, h.rbacService),
+	}
+	var inventory *models.AnsibleInventory
+	if !h.editInTurn(c, id, func() {
+		inventory, err = h.updateInventory(ctx, id, vcsConnectionID, &req, ansible.IdentityChange{Set: identitySet, ID: identityID}, edit, launchRefresh, credential, repositoryEdit)
+		if err == nil {
+			saveIdentity(inventory)
+		}
+	}) {
+		return
+	}
 	if errors.Is(err, ansible.ErrInventoryRefreshPending) {
 		jsonapi.WriteCodedError(c, http.StatusConflict, "edit_conflict", "Conflict",
 			"A job started by an inventory change still waits for this inventory to refresh. This request saved no changes. Change the source after the refresh finishes.")
@@ -1032,6 +1054,10 @@ func (h *InventoryHandler) Update(c *gin.Context) {
 	}
 	if errors.Is(err, errInventoryTriggerSourcePermission) {
 		jsonapi.WriteError(c, http.StatusForbidden, "Forbidden", inventoryTriggerSourcePermissionDetail)
+		return
+	}
+	if errors.Is(err, errConstructedInputs) {
+		jsonapi.WriteError(c, http.StatusForbidden, "Forbidden", constructedInputsForbidden)
 		return
 	}
 	if errors.Is(err, ansible.ErrIdentityBindingRefused) {
@@ -1149,7 +1175,7 @@ func (h *InventoryHandler) Delete(c *gin.Context) {
 	}
 	inventoryForRBAC, err := h.inventoryRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Inventory not found")
+		jsonapi.WriteLookupError(c, err, "Inventory not found")
 		return
 	}
 	// ?force=true cascades over every dependent resource (templates, jobs,
@@ -1310,7 +1336,7 @@ func (h *InventoryHandler) GetInventoryINI(c *gin.Context) {
 	}
 	inventory, err := h.inventoryRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Inventory not found")
+		jsonapi.WriteLookupError(c, err, "Inventory not found")
 		return
 	}
 	var hasPermission bool
@@ -1341,7 +1367,7 @@ func (h *InventoryHandler) GetInventoryINI(c *gin.Context) {
 			jsonapi.WriteError(c, http.StatusUnprocessableEntity, "Unprocessable Entity", err.Error())
 			return
 		}
-		jsonapi.WriteError(c, http.StatusInternalServerError, "Internal Server Error", err.Error())
+		jsonapi.WriteLookupError(c, err, "Inventory not found")
 		return
 	}
 
@@ -1367,7 +1393,7 @@ func (h *InventoryHandler) GetInventoryJSON(c *gin.Context) {
 	}
 	inventory, err := h.inventoryRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Inventory not found")
+		jsonapi.WriteLookupError(c, err, "Inventory not found")
 		return
 	}
 	var hasPermission bool
@@ -1394,7 +1420,7 @@ func (h *InventoryHandler) GetInventoryJSON(c *gin.Context) {
 
 	content, err := h.inventoryService.GenerateInventoryJSON(c.Request.Context(), id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusInternalServerError, "Internal Server Error", err.Error())
+		jsonapi.WriteLookupError(c, err, "Inventory not found")
 		return
 	}
 
@@ -1414,7 +1440,7 @@ func (h *InventoryHandler) SyncInventory(c *gin.Context) {
 
 	inventory, err := h.inventoryRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Inventory not found")
+		jsonapi.WriteLookupError(c, err, "Inventory not found")
 		return
 	}
 
@@ -1459,14 +1485,23 @@ func (h *InventoryHandler) SyncInventory(c *gin.Context) {
 		// request is recorded only while nothing newer wrote the status (#1166, D2 rules 1 and 2).
 		if h.workItems != nil {
 			observed := inventory.SyncStatusVersion
-			if _, err := h.workItems.RequestInventorySync(c.Request.Context(), inventory, "manual"); err != nil {
-				if answeredDeletedParent(c, err) {
+			deletedParent := false
+			if !h.editInTurn(c, inventory.ID, func() {
+				if _, err = h.workItems.RequestInventorySync(c.Request.Context(), inventory, "manual"); err == nil {
 					return
 				}
+				if deletedParent = answeredDeletedParent(c, err); deletedParent {
+					return
+				}
+				// In the same turn, because the record takes the inventory's lock as well.
 				if recErr := h.workItems.RecordFileSyncFailure(c.Request.Context(), inventory.ID, "Failed to request the sync: "+err.Error(),
 					ansible.WebhookSyncFailure, ansible.ObservedVersion(observed)); recErr != nil {
 					logger.Warnf("recording the failed rebuild request of inventory %s: %v", inventory.ID, recErr)
 				}
+			}) || deletedParent {
+				return
+			}
+			if err != nil {
 				jsonapi.WriteError(c, http.StatusInternalServerError, "Internal Server Error", "Failed to request the sync")
 				return
 			}
@@ -1480,7 +1515,10 @@ func (h *InventoryHandler) SyncInventory(c *gin.Context) {
 	// the transaction that queues the work item, so a refusal or a failure leaves the status as it
 	// was, and nothing this request writes later can overwrite a fast completion (#1113, D2).
 	if h.workItems != nil {
-		if _, err := h.workItems.RequestInventorySync(c.Request.Context(), inventory, "manual"); err != nil {
+		if !h.editInTurn(c, inventory.ID, func() { _, err = h.workItems.RequestInventorySync(c.Request.Context(), inventory, "manual") }) {
+			return
+		}
+		if err != nil {
 			if reason, refused := ansible.FileSyncRefusal(err); refused {
 				jsonapi.WriteError(c, http.StatusUnprocessableEntity, "Unprocessable Entity", reason)
 				return

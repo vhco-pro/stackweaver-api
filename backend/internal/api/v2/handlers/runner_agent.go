@@ -23,6 +23,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/michielvha/logger"
 	"github.com/michielvha/stackweaver/backend/internal/api/keyqueue"
 	"github.com/michielvha/stackweaver/backend/internal/api/metrics"
@@ -864,11 +865,12 @@ func (h *RunnerAgentHandler) JobStart(c *gin.Context) {
 		return
 	}
 	result, err := h.startExpectedClaim(c.Request.Context(), c.Param("id"), runner.ID, req)
-	if errors.Is(err, errRunWaitsForLock) || errors.Is(err, repository.ErrRunWaitsForQueue) {
-		// Kept, the reservation would be offered and refused again until the lock is gone, and would
-		// take this launcher's capacity all that time.
-		if releaseErr := repository.NewRunRepository(h.db).ReleaseReservation(c.Param("id"), runner.ID); releaseErr != nil {
-			logger.Warnf("Failed to release the reservation of waiting run %s: %v", c.Param("id"), releaseErr)
+	if errors.Is(err, repository.ErrClaimConflict) {
+		// Kept, the reservation would be offered and refused again until what the work waits for is
+		// gone, and would take this launcher's capacity all that time. A late start of an earlier
+		// attempt leaves the reservation for the next one; a request without an attempt names no earlier one.
+		if releaseErr := repository.ReleaseReservation(h.db.Where("? = 0 OR attempt < ?", req.Attempt, req.Attempt), runnerJobType(c.Param("id")), c.Param("id"), runner.ID); releaseErr != nil {
+			logger.Warnf("giving back refused work: %v", releaseErr)
 		}
 	}
 	if err != nil {
@@ -1208,7 +1210,8 @@ func (h *RunnerAgentHandler) inReportQueue(c *gin.Context, job *models.AnsibleJo
 	case errors.Is(stored, repository.ErrClaimConflict):
 		writeAttemptOver(c)
 		return true, nil
-	case stored != nil && ctx.Err() != nil:
+	case stored != nil && (ctx.Err() != nil || pgconn.Timeout(stored)):
+		// The driver can report an I/O timeout before the context publishes its error.
 		writeReportRefused(c)
 		return true, nil
 	default:
@@ -3176,27 +3179,50 @@ func (h *RunnerAgentHandler) findPendingJobsForRunner(ctx context.Context, runne
 		return nil, err
 	}
 	offers := make([]PendingJob, 0, len(pending))
-	repo := repository.NewRunnerRepository(scoped.db)
+	var refused []string
+	for {
+		offered, no, err := scoped.prepareOffers(ctx, runner, pending)
+		if err != nil {
+			return nil, err
+		}
+		offers = append(offers, offered...)
+		if len(no) == 0 {
+			return offers, nil
+		}
+		// Released first, because reserved work counts against the limit of its hosted pool. It is among
+		// the oldest, so the next reservation has to leave it out.
+		for _, job := range no {
+			if err := repository.ReleaseReservation(scoped.db, models.JobType(job.JobType), job.JobID, runner.ID); err != nil {
+				logger.Warnf("offering work to runner %s: %v", runner.ID, err)
+			}
+			refused = append(refused, job.JobID)
+		}
+		if pending, err = scoped.reserveNewJobsForRunner(runner, free-len(offers), refused...); err != nil {
+			return nil, err
+		}
+	}
+}
+
+// prepareOffers turns reserved work into offers. It returns apart the work the runner could not start:
+// another launcher took it, or it is no longer this one's to run, because its pool moved to another
+// placement group, say. The other offers stand.
+func (h *RunnerAgentHandler) prepareOffers(ctx context.Context, runner *models.Runner, pending []PendingJob) (offers, refused []PendingJob, err error) {
+	offers = make([]PendingJob, 0, len(pending))
+	repo := repository.NewRunnerRepository(h.db)
 	for _, job := range pending {
 		offer, eligible, err := repo.PrepareOffer(ctx, runner.ID, job)
 		if errors.Is(err, repository.ErrClaimForbidden) || errors.Is(err, repository.ErrClaimConflict) {
-			// Another launcher took it, or it is no longer this one's to run: its pool moved to another
-			// placement group, say. The other offers stand.
-			if errors.Is(err, repository.ErrClaimForbidden) {
-				if err := repository.ReleaseReservation(scoped.db, models.JobType(job.JobType), job.JobID, runner.ID); err != nil {
-					logger.Warnf("offering work to runner %s: %v", runner.ID, err)
-				}
-			}
+			refused = append(refused, job)
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if eligible {
 			offers = append(offers, offer)
 		}
 	}
-	return offers, nil
+	return offers, refused, nil
 }
 
 // unclaimedAfter is how long an online launcher may keep a reservation it does not claim. It claims
@@ -3212,25 +3238,49 @@ const unclaimedAfter = time.Minute
 // and under each pool's cap (#933, D2, D9). A reservation is released when its runner goes offline
 // (services/runner/monitor.go) or leaves it unclaimed (unclaimedAfter).
 func (h *RunnerAgentHandler) reservePendingJobsForRunner(runner *models.Runner, free int) ([]PendingJob, error) {
+	if err := repository.ReleaseJobsAwaitingInventory(h.db, runner.ID); err != nil {
+		return nil, err
+	}
 	if free <= 0 {
 		return nil, nil
 	}
-	engines := repository.RunnerEngines{Tofu: runner.CanExecuteTerraform(), Ansible: runner.CanExecuteAnsible(), WorkItems: h.offersWorkItems(runner)}
-	work, err := repository.HeldByRunner(h.db, runner.ID, free, engines)
+	work, err := repository.HeldByRunner(h.db, runner.ID, free, h.runnerEngines(runner))
 	if err != nil {
 		return nil, err
 	}
-	var reserved []repository.Reserved
-	if left := free - len(work); runner.IsHosted() {
-		reserved, err = repository.ReserveHosted(h.db, runner.ID, cmp.Or(runner.HostedGroup, "default"), left, settings.HostedDefaultMaxConcurrentJobs(os.Getenv), engines)
+	reserved, err := h.reserveNewJobsForRunner(runner, free-len(work))
+	if err != nil {
+		return nil, err
+	}
+	return append(h.reservedOffers(work), reserved...), nil
+}
+
+// reserveNewJobsForRunner reserves up to free pieces of work that no runner holds, none of them refused.
+func (h *RunnerAgentHandler) reserveNewJobsForRunner(runner *models.Runner, free int, refused ...string) ([]PendingJob, error) {
+	var (
+		reserved []repository.Reserved
+		err      error
+	)
+	engines := h.runnerEngines(runner)
+	engines.Refused = refused
+	if runner.IsHosted() {
+		reserved, err = repository.ReserveHosted(h.db, runner.ID, cmp.Or(runner.HostedGroup, "default"), free, settings.HostedDefaultMaxConcurrentJobs(os.Getenv), engines)
 	} else {
-		reserved, err = repository.ReserveFromPool(h.db, runner.ID, runner.PoolID(), left, engines)
+		reserved, err = repository.ReserveFromPool(h.db, runner.ID, runner.PoolID(), free, engines)
 	}
 	if err != nil {
 		return nil, err
 	}
-	offers := make([]PendingJob, 0, free)
-	for _, w := range append(work, reserved...) {
+	return h.reservedOffers(reserved), nil
+}
+
+func (h *RunnerAgentHandler) runnerEngines(runner *models.Runner) repository.RunnerEngines {
+	return repository.RunnerEngines{Tofu: runner.CanExecuteTerraform(), Ansible: runner.CanExecuteAnsible(), WorkItems: h.offersWorkItems(runner)}
+}
+
+func (h *RunnerAgentHandler) reservedOffers(work []repository.Reserved) []PendingJob {
+	offers := make([]PendingJob, 0, len(work))
+	for _, w := range work {
 		switch {
 		case w.Run != nil:
 			offers = append(offers, h.runOffer(w.Run))
@@ -3240,7 +3290,7 @@ func (h *RunnerAgentHandler) reservePendingJobsForRunner(runner *models.Runner, 
 			offers = append(offers, workItemOffer(w.WorkItem))
 		}
 	}
-	return offers, nil
+	return offers
 }
 
 // runOffer is the offer of one OpenTofu run's next phase.

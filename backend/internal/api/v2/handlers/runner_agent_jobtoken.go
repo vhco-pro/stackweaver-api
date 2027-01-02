@@ -179,7 +179,7 @@ func (h *RunnerAgentHandler) jobTokenForClaim(c *gin.Context, runnerID uuid.UUID
 		}
 		orgID, kind, attempt, timeout, pool = item.OrganizationID, models.JobTypeWorkItem, item.Attempt, settings.SyncTimeoutLimits(os.Getenv).Stored(item.TimeoutSeconds), item.AgentPoolID
 		recovery, active = item.ClaimRecovery, item.Status == models.WorkItemStatusRunning
-		target, placement = &models.WorkItem{ID: item.ID}, item.Placement
+		target, placement = &models.WorkItem{ID: item.ID, Kind: item.Kind}, item.Placement
 		assignee, what = item.RunnerID, "work item"
 		if item.Kind == models.WorkItemConfigurationPrepare {
 			prepare = item

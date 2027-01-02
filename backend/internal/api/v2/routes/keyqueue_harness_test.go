@@ -197,10 +197,16 @@ func (f *keyQueueFixture) hold(t *testing.T, lock string, args ...any) (release 
 	return release
 }
 
-// advisoryWaits counts the sessions of the database that wait for an advisory lock.
+// advisoryWaits counts pending advisory lock requests in the fixture's database.
 func (f *keyQueueFixture) advisoryWaits(t *testing.T) int64 {
 	t.Helper()
-	return f.sessions(t, "wait_event_type = 'Lock' AND wait_event = 'advisory'")
+	var n int64
+	if err := f.db.Raw(`SELECT count(*) FROM pg_locks
+		WHERE locktype = 'advisory' AND NOT granted
+		AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`).Scan(&n).Error; err != nil {
+		t.Fatalf("reading the pending advisory locks: %v", err)
+	}
+	return n
 }
 
 // sessions counts the sessions of the database that match an SQL condition.

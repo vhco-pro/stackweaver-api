@@ -224,16 +224,15 @@ func (h *APIKeyHandler) DeleteAPIKey(c *gin.Context) {
 
 	// A key that is not the caller's, or does not exist, is not found.
 	apiKey, err := h.apiKeyService.GetAPIKey(id, user.ID)
-	if err != nil || apiKey == nil {
-		jsonapi.WriteError(c, http.StatusNotFound, jsonapi.TitleNotFound, "API key not found")
+	if err != nil {
+		jsonapi.WriteLookupError(c, err, "API key not found")
 		return
 	}
-
 	// Delete the API key; the event is recorded only when this request's delete removed it.
 	removed, err := h.apiKeyService.RemoveAPIKey(id, user.ID)
 	if err != nil {
 		logger.Warnf("deleting an API key of user %s: %s", user.ID, failure.Class(err))
-		jsonapi.WriteError(c, http.StatusInternalServerError, jsonapi.TitleInternal, "failed to delete API key")
+		jsonapi.WriteError(c, http.StatusInternalServerError, jsonapi.TitleInternal, "Could not delete the API key.")
 		return
 	}
 	if removed && h.recorder != nil {

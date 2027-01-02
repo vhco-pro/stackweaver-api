@@ -38,6 +38,7 @@ type ProvisioningCallbackHandler struct {
 	templateRepo *repository.AnsibleJobTemplateRepository
 	jobService   *ansible.JobService
 	names        *callerNames
+	inventoryQueue
 }
 
 // NewProvisioningCallbackHandler creates a provisioning callback handler.
@@ -92,7 +93,8 @@ func (h *ProvisioningCallbackHandler) Handle(c *gin.Context) {
 }
 
 // admit decides a callback. The key comes before any other work, the lookup of the caller's names
-// included; LaunchCallback checks it again, on the row it locks.
+// included; LaunchCallback checks it again, on the row it locks. A machine calls once, so its call waits for
+// the inventory's turn for as long as the machine stays connected.
 func (h *ProvisioningCallbackHandler) admit(ctx context.Context, id uuid.UUID, key string, address netip.Addr) (*models.AnsibleJob, ansible.CallbackOutcome, error) {
 	template, err := h.templateRepo.GetByID(id)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -104,7 +106,15 @@ func (h *ProvisioningCallbackHandler) admit(ctx context.Context, id uuid.UUID, k
 	if !ansible.AcceptsCallback(template, key) {
 		return nil, ansible.CallbackRefused, ansible.ErrCallbackRefused
 	}
-	return h.jobService.LaunchCallback(ctx, id, key, ansible.CallbackCaller{Address: address, Names: h.names.confirmed(ctx, address)})
+	caller := ansible.CallbackCaller{Address: address, Names: h.names.confirmed(ctx, address)}
+	var job *models.AnsibleJob
+	var outcome ansible.CallbackOutcome
+	if waitErr := h.queue.Do(ctx, template.InventoryID.String(), func() {
+		job, outcome, err = h.jobService.LaunchCallback(ctx, id, key, caller)
+	}); waitErr != nil {
+		return nil, ansible.CallbackRefused, fmt.Errorf("waiting for the inventory's other launches: %w", waitErr)
+	}
+	return job, outcome, err
 }
 
 // hostConfigKey reads host_config_key from a form body or a JSON body. A body sent as a form that is

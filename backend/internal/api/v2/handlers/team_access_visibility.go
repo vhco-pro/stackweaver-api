@@ -13,6 +13,7 @@ import (
 	"github.com/michielvha/stackweaver/backend/internal/api/v2/jsonapi"
 	"github.com/michielvha/stackweaver/backend/internal/services/rbac"
 	"github.com/michielvha/stackweaver/core/models"
+	"github.com/michielvha/stackweaver/core/repository"
 )
 
 // Team access reads follow the rule Terraform Enterprise documents identically for
@@ -125,20 +126,76 @@ func accessRowVisible(c *gin.Context, rbacService *rbac.Service, userID uuid.UUI
 // teamVisibleTo reports whether the caller may read team. When not, it writes the answer a
 // missing team gets and returns false.
 func teamVisibleTo(c *gin.Context, rbacService *rbac.Service, userID uuid.UUID, team *models.Team) bool {
-	// A team whose visibility could not be decided is answered as one that does not exist too: an
-	// error here would tell a team id that exists from one that does not. The failure is logged.
-	// A team is seen inside its organization only: to anyone else also a visible one does not exist.
-	inOrg, err := rbacService.UserInOrg(c.Request.Context(), userID, team.OrganizationID)
-	var viewer teamViewer
-	if err == nil && inOrg {
-		viewer, err = newTeamViewer(c.Request.Context(), rbacService, userID, team.OrganizationID)
+	viewer, ok := teamViewerForCaller(c, rbacService, userID, team.OrganizationID)
+	if !ok {
+		return false
 	}
-	if err != nil {
-		logger.Warnf("team visibility: deciding whether user %s sees team %s failed: %v", userID, team.ID, err)
-	}
-	if err != nil || !inOrg || !viewer.sees(team) {
+	if !viewer.sees(team) {
 		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Team not found")
 		return false
 	}
 	return true
+}
+
+// teamViewerForCaller conceals teams when a lookup by ID could not confirm the caller's visibility.
+func teamViewerForCaller(c *gin.Context, rbacService *rbac.Service, userID, orgID uuid.UUID) (teamViewer, bool) {
+	ctx := c.Request.Context()
+	inOrg, err := rbacService.UserInOrg(ctx, userID, orgID)
+	var viewer teamViewer
+	if err == nil && inOrg {
+		viewer, err = newTeamViewer(ctx, rbacService, userID, orgID)
+	}
+	if err != nil {
+		logger.Warnf("checking team visibility for user %s in organization %s: %v", userID, orgID, err)
+	}
+	if err != nil || !inOrg {
+		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Team not found")
+		return teamViewer{}, false
+	}
+	return viewer, true
+}
+
+// visibleTeamByID loads a team within the caller's visibility, so a failed association read of a team
+// the caller does not see is answered as one that does not exist.
+func visibleTeamByID(c *gin.Context, rbacService *rbac.Service, teams *repository.TeamRepository, userID, teamID uuid.UUID) (*repository.TeamWithSSOProvider, bool) {
+	ctx := c.Request.Context()
+	orgID, err := teams.TeamOrganizationID(ctx, teamID)
+	if err != nil {
+		jsonapi.WriteLookupError(c, err, "Team not found")
+		return nil, false
+	}
+	viewer, ok := teamViewerForCaller(c, rbacService, userID, orgID)
+	if !ok {
+		return nil, false
+	}
+	team, err := teams.GetVisibleByID(ctx, orgID, teamID, viewer.all, viewer.memberTeamIDs())
+	if err != nil {
+		jsonapi.WriteLookupError(c, err, "Team not found")
+		return nil, false
+	}
+	return team, true
+}
+
+// visibleTeamByName is visibleTeamByID for a team named in an organization. The caller's visibility is
+// resolved before the name is looked up, so its failure has one answer for every name.
+func visibleTeamByName(c *gin.Context, rbacService *rbac.Service, teams *repository.TeamRepository, userID, orgID uuid.UUID, name string) (*repository.TeamWithSSOProvider, bool) {
+	ctx := c.Request.Context()
+	inOrg, err := rbacService.UserInOrg(ctx, userID, orgID)
+	if err == nil && !inOrg {
+		jsonapi.WriteError(c, http.StatusNotFound, jsonapi.TitleNotFound, "Team not found")
+		return nil, false
+	}
+	var viewer teamViewer
+	if err == nil {
+		viewer, err = newTeamViewer(ctx, rbacService, userID, orgID)
+	}
+	var team *repository.TeamWithSSOProvider
+	if err == nil {
+		team, err = teams.GetVisibleByName(ctx, orgID, name, viewer.all, viewer.memberTeamIDs())
+	}
+	if err != nil {
+		jsonapi.WriteLookupError(c, err, "Team not found")
+		return nil, false
+	}
+	return team, true
 }

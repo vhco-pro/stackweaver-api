@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"sync"
 	"time"
 
@@ -106,9 +107,15 @@ func (s *DriftDetectionService) run() {
 
 // defaultAssessmentSchedule paces workspaces that were pulled into drift detection through the
 // assessments flags (workspace assessments_enabled / org assessments_enforced) without a drift
-// schedule of their own. Daily, matching TFE's roughly-every-24h assessment cadence. Never
-// persisted onto the workspace row - it only feeds the in-loop due calculation.
-const defaultAssessmentSchedule = "0 3 * * *"
+// schedule of their own: daily, matching TFE's roughly-every-24h assessment cadence, at a minute of
+// the day taken from the workspace's id, so that an organization's checks are spread over the day.
+// Never persisted onto the workspace row - it only feeds the in-loop due calculation.
+func defaultAssessmentSchedule(workspaceID string) string {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(workspaceID))
+	minute := h.Sum32() % (24 * 60)
+	return fmt.Sprintf("%d %d * * *", minute%60, minute/60)
+}
 
 // processDueDriftChecks finds and executes all due drift detection checks
 func (s *DriftDetectionService) processDueDriftChecks() {
@@ -150,7 +157,7 @@ func (s *DriftDetectionService) processDueDriftChecks() {
 			if !assessed[workspace.ID] {
 				continue
 			}
-			schedule = defaultAssessmentSchedule
+			schedule = defaultAssessmentSchedule(workspace.ID)
 		}
 
 		// Calculate next run time if not set

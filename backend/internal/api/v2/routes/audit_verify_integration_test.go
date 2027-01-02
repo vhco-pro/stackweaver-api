@@ -6,6 +6,7 @@ package routes_test
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -207,6 +208,73 @@ func isInteger(v any) bool {
 	return ok && f == float64(int64(f))
 }
 
+func TestAuditReadErrorsLogCause(t *testing.T) {
+	f := newVerifyFixture(t)
+	project := &models.Project{ID: uuid.New(), OrganizationID: f.orgA.ID, Name: "audit-permission"}
+	workspace := &models.Workspace{ID: "ws-" + uuid.NewString()[:8], ProjectID: project.ID, Name: "audit-permission"}
+	for _, record := range []any{project, workspace} {
+		if err := f.db.Create(record).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	const membershipCause = "injected audit membership lookup error"
+	const permissionCause = "injected audit team lookup error"
+	const queryCause = "injected audit projection error"
+	failMembership := false
+	if err := f.db.Callback().Query().Before("gorm:query").Register("test:audit_team_lookup", func(db *gorm.DB) {
+		switch {
+		case failMembership && db.Statement.Table == "organization_members":
+			_ = db.AddError(errors.New(membershipCause))
+		case db.Statement.Table == "teams":
+			_ = db.AddError(errors.New(permissionCause))
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Callback().Row().Before("gorm:row").Register("test:audit_projection", func(db *gorm.DB) {
+		if strings.Contains(db.Statement.SQL.String(), "FROM pg_attribute") {
+			_ = db.AddError(errors.New(queryCause))
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name, method, path, token, cause, detail string
+	}{
+		{"VerifyOwner", http.MethodPost, "/api/v2/organizations/" + f.orgA.Name + "/audit-events/actions/verify", "", permissionCause, "Could not check permissions"},
+		{"OrganizationMembership", http.MethodGet, "/api/v2/activities?organization_id=" + f.orgA.ID.String(), "", membershipCause, "Could not check organization membership"},
+		{"WorkspaceMembership", http.MethodGet, "/api/v2/activities?workspace_id=" + workspace.ID, "", membershipCause, "Could not check organization membership"},
+		{"WorkspacePermission", http.MethodGet, "/api/v2/activities?workspace_id=" + workspace.ID, "", permissionCause, "Could not check workspace permissions"},
+		{"OrganizationVisibility", http.MethodGet, "/api/v2/activities?organization_id=" + f.orgA.ID.String(), "", permissionCause, "Could not check permissions"},
+		{"BoundTokenVisibility", http.MethodGet, "/api/v2/activities/recent", f.tokens["organization"], permissionCause, "Could not check permissions"},
+		{"ListQuery", http.MethodGet, "/api/v2/activities", "", queryCause, "Could not read activities"},
+		{"RecentQuery", http.MethodGet, "/api/v2/activities/recent", "", queryCause, "Could not read activities"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			failMembership = tc.cause == membershipCause
+			req := httptest.NewRequestWithContext(t.Context(), tc.method, tc.path, nil)
+			if tc.token != "" {
+				req.Header.Set("Authorization", "Bearer "+tc.token)
+			} else {
+				req.AddCookie(f.sessions["owner"])
+				browserHeaders(req)
+			}
+			rec := httptest.NewRecorder()
+			logged := captureLog(t, func() { f.router.ServeHTTP(rec, req) })
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("status = %d, want 500: %s", rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(logged, tc.detail+": ") || !strings.Contains(logged, tc.cause) {
+				t.Errorf("log = %q, want %q and its cause %q", logged, tc.detail, tc.cause)
+			}
+			if !strings.Contains(rec.Body.String(), tc.detail) || strings.Contains(rec.Body.String(), tc.cause) {
+				t.Errorf("response = %s, want generic detail %q", rec.Body.String(), tc.detail)
+			}
+		})
+	}
+}
+
 // TestAuditVerifyRoutes proves AC-08: who may verify which chain, the responses' shape and the platform
 // route's chain parameter. The verification budget and its deadline are proved through the API's own
 // configuration and server assembly, by TestAuditVerifyBudget in backend/cmd/api.
@@ -221,7 +289,7 @@ func TestAuditVerifyRoutes(t *testing.T) {
 		if r.code != http.StatusOK || r.id != "org:"+f.orgA.ID.String() || !isInteger(r.seq) || !isInteger(r.through) {
 			t.Fatalf("owner session: %+v", r)
 		}
-		for role, want := range map[string]int{"member": http.StatusForbidden, "ownerB": http.StatusForbidden} {
+		for role, want := range map[string]int{"member": http.StatusForbidden, "ownerB": http.StatusNotFound} {
 			if r := f.post(t, f.router, orgPath, "", f.sessions[role]); r.code != want {
 				t.Fatalf("%s session: %d, want %d", role, r.code, want)
 			}
@@ -327,7 +395,18 @@ func TestAuditVerifyRouteRefusesCatalogueDrift(t *testing.T) {
 	if err := f.af.Exec(f.name, audittest.Migration, `ALTER TABLE public.audit_logs DISABLE TRIGGER audit_logs_no_update`); err != nil {
 		t.Fatal(err)
 	}
-	if result := verify(); result.code != http.StatusInternalServerError || result.verdict != "" {
-		t.Fatalf("after disabling the trigger: %+v, want 500 without a verdict", result)
+	assertAuditVerifyLogsCatalogueDrift(t, verify)
+}
+
+func assertAuditVerifyLogsCatalogueDrift(t *testing.T, verify func() verifyResult) {
+	t.Helper()
+	var result verifyResult
+	logged := captureLog(t, func() { result = verify() })
+	if result.code != http.StatusInternalServerError || result.verdict != "" ||
+		!strings.Contains(result.body, "the verification failed") || strings.Contains(result.body, "audit_logs_no_update") {
+		t.Fatalf("after disabling the trigger: %+v, want a generic 500 without a verdict", result)
+	}
+	if !strings.Contains(logged, "audit_logs_no_update is not enabled for ordinary sessions") {
+		t.Errorf("verification log = %q, want the disabled trigger diagnosis", logged)
 	}
 }

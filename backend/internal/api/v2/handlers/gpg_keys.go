@@ -50,10 +50,13 @@ func NewGPGKeyHandler(
 	}
 }
 
-// reachableOrg returns the organization a namespace names when the caller's token may reach it.
-// These routes are outside the org wall, so they apply its rules here: a token reads the same 404 for
-// an organization it is not in and for one that does not exist. It writes the refusal.
+// reachableOrg returns the organization a namespace names when the caller may reach it. These routes
+// are outside the org wall, so they apply its rules here: a browser session and a token each read the
+// same 404 for an organization they are not in and for one that does not exist. It writes the refusal.
 func (h *GPGKeyHandler) reachableOrg(c *gin.Context, namespace string) (*models.Organization, bool) {
+	if !middleware.AdmitSession(c, h.orgResolver, namespace) {
+		return nil, false
+	}
 	org, err := h.orgRepo.GetByName(namespace)
 	if !middleware.AuthorizeBodyResolvedOrg(c, h.orgResolver, func(middleware.OrgResolver) (uuid.UUID, error) {
 		if err != nil {
@@ -64,7 +67,7 @@ func (h *GPGKeyHandler) reachableOrg(c *gin.Context, namespace string) (*models.
 		return nil, false
 	}
 	if err != nil {
-		gpgError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return nil, false
 	}
 	return org, true
@@ -313,7 +316,7 @@ func (h *GPGKeyHandler) resolveKey(c *gin.Context) (*models.GPGKey, *models.Orga
 	}
 	key, err := h.gpgKeyRepo.GetByKeyID(org.ID, c.Param("key_id"))
 	if err != nil {
-		gpgError(c, http.StatusNotFound, "Not Found", "GPG key not found")
+		jsonapi.WriteLookupError(c, err, "GPG key not found")
 		return nil, nil, false
 	}
 	return key, org, true

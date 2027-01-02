@@ -205,7 +205,7 @@ func (h *EffectiveSettingsHandlerV2) GetWorkspace(c *gin.Context) {
 	}
 	ws, err := h.workspaceRepo.GetByID(c.Param("id"))
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 	ok, err := h.rbacService.CheckResourcePermission(c.Request.Context(), user.ID, rbac.ResourceTypeTerraformWorkspace, ws.ID, rbac.PermissionWorkspaceRead, &ws.ProjectID)
@@ -242,7 +242,7 @@ func (h *EffectiveSettingsHandlerV2) GetJobTemplate(c *gin.Context) {
 	}
 	tpl, err := h.templateRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Job template not found")
+		jsonapi.WriteLookupError(c, err, "Job template not found")
 		return
 	}
 	ok, err := h.rbacService.CheckResourcePermission(c.Request.Context(), user.ID, rbac.ResourceTypeAnsibleJobTemplate, tpl.ID.String(), rbac.PermissionAnsibleJobTemplateRead, &tpl.ProjectID)
@@ -287,12 +287,12 @@ func (h *EffectiveSettingsHandlerV2) GetInventorySource(c *gin.Context) {
 	}
 	source, err := h.sourceRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Inventory source not found")
+		jsonapi.WriteLookupError(c, err, "Inventory source not found")
 		return
 	}
 	inventory, err := h.inventoryRepo.GetByID(source.InventoryID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Inventory not found")
+		jsonapi.WriteLookupError(c, err, "Inventory not found")
 		return
 	}
 	// The source inherits its inventory's scope, as every inventory sub-resource does
@@ -342,7 +342,7 @@ func (h *EffectiveSettingsHandlerV2) GetInventory(c *gin.Context) {
 	}
 	inventory, err := h.inventoryRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Inventory not found")
+		jsonapi.WriteLookupError(c, err, "Inventory not found")
 		return
 	}
 	var allowed bool

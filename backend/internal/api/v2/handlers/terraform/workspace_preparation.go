@@ -69,7 +69,7 @@ func (h *WorkspaceHandlerV2) SetPreparationTools(tools preparation.Table) { h.to
 func (h *WorkspaceHandlerV2) GetPreparation(c *gin.Context) {
 	workspace, err := h.workspaceRepo.GetByID(c.Param("id"))
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, jsonapi.TitleNotFound, "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 	if !h.knownToCaller(c, workspace) || !h.authorizeWorkspaceReadAs(c, workspace, "Workspace not found") {
@@ -84,7 +84,7 @@ func (h *WorkspaceHandlerV2) GetPreparation(c *gin.Context) {
 func (h *WorkspaceHandlerV2) UpdatePreparation(c *gin.Context) {
 	workspace, err := h.workspaceRepo.GetByID(c.Param("id"))
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, jsonapi.TitleNotFound, "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 	if !h.knownToCaller(c, workspace) || !h.authorizeWorkspaceAdmin(c, workspace) {

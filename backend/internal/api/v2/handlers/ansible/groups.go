@@ -4,6 +4,7 @@ package ansible
 
 import (
 	"cmp"
+	"context"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -23,6 +24,7 @@ type GroupHandler struct {
 	inventoryRepo    *repository.AnsibleInventoryRepository
 	authService      *auth.Service
 	rbacService      *rbac.Service
+	inventoryQueue
 }
 
 // NewGroupHandler creates a new group handler
@@ -46,12 +48,12 @@ func NewGroupHandler(
 func (h *GroupHandler) authorizeGroup(c *gin.Context, groupID uuid.UUID, write bool) (*models.AnsibleInventoryGroup, bool) {
 	group, err := h.inventoryService.GetGroup(c.Request.Context(), groupID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Group not found")
+		jsonapi.WriteLookupError(c, err, "Group not found")
 		return nil, false
 	}
 	inventory, err := h.inventoryService.GetInventory(c.Request.Context(), group.InventoryID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Inventory not found")
+		jsonapi.WriteLookupError(c, err, "Inventory not found")
 		return nil, false
 	}
 	if !authorizeInventoryResource(c, h.authService, h.rbacService, inventory, write, "Group not found") {
@@ -65,7 +67,7 @@ func (h *GroupHandler) authorizeGroup(c *gin.Context, groupID uuid.UUID, write b
 func (h *GroupHandler) authorizeInventoryByID(c *gin.Context, inventoryID uuid.UUID, write bool) bool {
 	inventory, err := h.inventoryService.GetInventory(c.Request.Context(), inventoryID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Inventory not found")
+		jsonapi.WriteLookupError(c, err, "Inventory not found")
 		return false
 	}
 	return authorizeInventoryResource(c, h.authService, h.rbacService, inventory, write, "Inventory not found")
@@ -174,14 +176,19 @@ func (h *GroupHandler) Create(c *gin.Context) {
 		parentID = &pid
 	}
 
-	group, err := h.inventoryService.CreateGroup(
-		c.Request.Context(),
-		inventoryID,
-		req.Data.Attributes.Name,
-		req.Data.Attributes.Description,
-		req.Data.Attributes.Variables,
-		parentID,
-	)
+	var group *models.AnsibleInventoryGroup
+	if !h.handWriteInTurn(c, inventoryID, func(ctx context.Context) {
+		group, err = h.inventoryService.CreateGroup(
+			ctx,
+			inventoryID,
+			req.Data.Attributes.Name,
+			req.Data.Attributes.Description,
+			req.Data.Attributes.Variables,
+			parentID,
+		)
+	}) {
+		return
+	}
 	if err != nil {
 		writeInventoryWriteError(c, err, "Group not found")
 		return
@@ -218,7 +225,8 @@ func (h *GroupHandler) Update(c *gin.Context) {
 		return
 	}
 
-	if _, ok := h.authorizeGroup(c, id, true); !ok {
+	before, ok := h.authorizeGroup(c, id, true)
+	if !ok {
 		return
 	}
 
@@ -246,15 +254,21 @@ func (h *GroupHandler) Update(c *gin.Context) {
 		parentID = &pid
 	}
 
-	group, err := h.inventoryService.UpdateGroup(
-		c.Request.Context(),
-		id,
-		req.Data.Attributes.Name,
-		req.Data.Attributes.Description,
-		req.Data.Attributes.Variables,
-		parentID,
-		parent.Clears(),
-	)
+	var group *models.AnsibleInventoryGroup
+	inventories := h.inventoryService.WithBuildCheck(buildCheck(c, h.authService, h.rbacService))
+	if !h.handWriteInTurn(c, before.InventoryID, func(ctx context.Context) {
+		group, err = inventories.UpdateGroup(
+			ctx,
+			id,
+			req.Data.Attributes.Name,
+			req.Data.Attributes.Description,
+			req.Data.Attributes.Variables,
+			parentID,
+			parent.Clears(),
+		)
+	}) {
+		return
+	}
 	if err != nil {
 		writeInventoryWriteError(c, err, "Group not found")
 		return
@@ -273,11 +287,18 @@ func (h *GroupHandler) Delete(c *gin.Context) {
 		return
 	}
 
-	if _, ok := h.authorizeGroup(c, id, true); !ok {
+	group, ok := h.authorizeGroup(c, id, true)
+	if !ok {
 		return
 	}
 
-	if err := h.inventoryService.DeleteGroup(c.Request.Context(), id); err != nil {
+	inventories := h.inventoryService.WithBuildCheck(buildCheck(c, h.authService, h.rbacService))
+	if !h.handWriteInTurn(c, group.InventoryID, func(ctx context.Context) {
+		err = inventories.DeleteGroup(ctx, id)
+	}) {
+		return
+	}
+	if err != nil {
 		writeInventoryWriteError(c, err, "Group not found")
 		return
 	}

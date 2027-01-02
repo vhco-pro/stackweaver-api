@@ -96,7 +96,7 @@ func (h *WorkspaceHandlerV2) GetAssessmentResult(c *gin.Context) {
 	}
 	workspace, err := h.workspaceRepo.GetByID(a.WorkspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Assessment result not found")
+		jsonapi.WriteLookupError(c, err, "Assessment result not found")
 		return
 	}
 	if !h.authorizeWorkspaceReadAs(c, workspace, "Assessment result not found") {

@@ -57,10 +57,11 @@ var secretKeys = []string{"password", "_pass", "secret", "token", "private_key",
 
 // secretSetting finds a named secret in text that is not YAML, such as an INI inventory: a value in
 // quotes or up to the next space, where a comma or a brace can end it or be part of it, and one that
-// takes the rest of its line.
-var secretSetting, secretWord, secretLine = func() (setting, word, line *regexp.Regexp) {
+// takes the rest of its line. secretQuoted takes a value in double quotes with its escapes.
+var secretSetting, secretWord, secretLine, secretQuoted = func() (setting, word, line, quoted *regexp.Regexp) {
 	name := `[\w.-]*(?:` + strings.Join(secretKeys, "|") + `)["']?[ \t]*[=:][ \t]*`
-	return regexp.MustCompile(`(?i)` + name + `("[^"\n]*"|'[^'\n]*'|[^\s,}]+)`), regexp.MustCompile(`(?i)` + name + `([^\s"']\S*)`), regexp.MustCompile(`(?im)^[ \t]*["']?` + name + `(.+)$`)
+	return regexp.MustCompile(`(?i)` + name + `("[^"\n]*"|'[^'\n]*'|[^\s,}]+)`), regexp.MustCompile(`(?i)` + name + `([^\s"']\S*)`), regexp.MustCompile(`(?im)^[ \t]*["']?` + name + `(.+)$`),
+		regexp.MustCompile(`(?i)` + name + `("(?:[^"\\\n]|\\.)*")`)
 }()
 
 // AddFile masks the secrets in a file Ansible reads: the settings of a YAML or JSON file whose name
@@ -82,6 +83,12 @@ func (m *Mask) AddInventory(content string) {
 			if value := strings.TrimSpace(match[1]); !strings.Contains(value, "{{") {
 				secrets = append(secrets, strings.Trim(value, `"'`))
 			}
+		}
+	}
+	// TOML writes a value in quotes with escapes, and Ansible shows what they stand for.
+	for _, match := range secretQuoted.FindAllStringSubmatch(content, -1) {
+		if value, err := strconv.Unquote(match[1]); err == nil && !strings.Contains(value, "{{") {
+			secrets = append(secrets, value)
 		}
 	}
 	m.Add(secrets...)

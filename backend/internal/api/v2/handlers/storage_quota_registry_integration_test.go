@@ -42,7 +42,7 @@ func TestRegistryPublish_OverQuota(t *testing.T) {
 			return serveRegistryPublish(router, f.moduleRequest(t, module, "1.0.0", archive))
 		}
 		publishProvider := func() *httptest.ResponseRecorder {
-			req, _ := f.providerRequest(t, provider, "amd64", []byte("provider binary"), false)
+			req, _ := f.providerRequest(t, provider, "amd64", providerArchive("provider binary"), false)
 			return serveRegistryPublish(router, req)
 		}
 		setTotal := registryQuotaSnapshot(t, f.db, f.org.ID, 1024)

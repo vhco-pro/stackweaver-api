@@ -11,9 +11,13 @@ package routes_test
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
+
+	"gorm.io/gorm"
 
 	"github.com/google/uuid"
 	"github.com/michielvha/stackweaver/core/models"
@@ -191,4 +195,31 @@ func TestVarsetUpdate_ReplacesAttachments(t *testing.T) {
 func sorted(ids ...string) []string {
 	slices.Sort(ids)
 	return ids
+}
+
+// The name orders sets of the same priority, so a blank one would change which value a run gets.
+func TestVarsetName_BlankOrTooLongIsRefused(t *testing.T) {
+	f := setupScopedTokens(t)
+	token := f.scopedKey(t, "org:"+f.org.ID.String()+":write")
+	set := models.VariableSet{ID: "varset-vsn" + uuid.NewString()[:8] + "0000", OrganizationID: f.org.ID, Name: "vsn-kept"}
+	if err := f.h.db.Create(&set).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"", "  ", strings.Repeat("n", 256)} {
+		for path, method := range map[string]string{
+			"/api/v2/varsets/" + set.ID:                        http.MethodPatch,
+			"/api/v2/organizations/" + f.org.Name + "/varsets": http.MethodPost,
+		} {
+			rec := f.do(t, token, method, path, map[string]any{"data": map[string]any{"type": "varsets", "attributes": map[string]any{"name": name}}})
+			if want := http.StatusUnprocessableEntity; rec.Code != want && (method != http.MethodPost || name != "" || rec.Code != http.StatusBadRequest) {
+				t.Errorf("%s with a name of %d characters = HTTP %d, want %d: %s", method, len(name), rec.Code, want, rec.Body)
+			}
+		}
+	}
+	var kept, refused int64
+	sets := f.h.db.Model(&models.VariableSet{}).Where("organization_id = ?", f.org.ID).Session(&gorm.Session{})
+	if err := errors.Join(sets.Where("id = ? AND name = ?", set.ID, "vsn-kept").Count(&kept).Error,
+		sets.Where("btrim(name) = ''").Count(&refused).Error); err != nil || kept != 1 || refused != 0 {
+		t.Errorf("%d sets kept their name and %d are blank, %v, want 1 and 0", kept, refused, err)
+	}
 }

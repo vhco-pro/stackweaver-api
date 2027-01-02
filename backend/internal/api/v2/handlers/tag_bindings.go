@@ -139,7 +139,7 @@ func (h *TagBindingHandlerV2) authProject(c *gin.Context, write bool) (*models.P
 	}
 	project, err := h.projectRepo.GetByID(projectID)
 	if err != nil {
-		tagErr(c, http.StatusNotFound, "Not Found", "Project not found")
+		jsonapi.WriteLookupError(c, err, "Project not found")
 		return nil, false
 	}
 	if write {
@@ -174,7 +174,7 @@ func (h *TagBindingHandlerV2) authWorkspace(c *gin.Context, write bool) (*models
 	}
 	ws, err := h.workspaceRepo.GetByID(workspaceID)
 	if err != nil {
-		tagErr(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return nil, false
 	}
 	var ok bool

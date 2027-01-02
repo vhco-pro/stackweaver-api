@@ -80,6 +80,10 @@ func (h *RunnerAgentHandler) attemptIdentity(runner *models.Runner, kind models.
 			return nil, fmt.Errorf("parsing the run image %q of %s: %w", image.ID, jobID, err)
 		}
 		decision.RunImageID = &id
+		// Preparations resolve their image and toolchain on each token request.
+		if item, ok := target.(*models.WorkItem); !ok || item.Kind != models.WorkItemConfigurationPrepare {
+			decision.RunImageReference, decision.RunImageDigest = image.Ref, image.Digest
+		}
 	}
 	if decision.ImageCollections, err = h.projectImageCollections(kind, jobID); err != nil {
 		return nil, err

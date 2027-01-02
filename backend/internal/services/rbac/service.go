@@ -658,6 +658,11 @@ func (s *Service) getPermissionsFromProjectAccess(projectAccess *models.TeamProj
 	return perms
 }
 
+// WorkspaceLevelPermissions returns the grants of a fixed workspace access level.
+func WorkspaceLevelPermissions(level string) map[Permission]bool {
+	return (&Service{}).getPermissionsFromWorkspaceAccess(&models.TeamWorkspaceAccess{Access: &level})
+}
+
 // getPermissionsFromWorkspaceAccess extracts all permissions from team workspace access
 func (s *Service) getPermissionsFromWorkspaceAccess(workspaceAccess *models.TeamWorkspaceAccess) map[Permission]bool {
 	perms := make(map[Permission]bool)

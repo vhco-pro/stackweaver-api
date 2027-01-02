@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"reflect"
 	"regexp"
@@ -280,9 +281,11 @@ func ownersTeamMember(method, relationship string) func(*testing.T, *writeRun) *
 func teamNotification(method string, body any) func(*testing.T, *writeRun) *http.Request {
 	return func(t *testing.T, w *writeRun) *http.Request {
 		t.Helper()
+		receiver := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) { rw.WriteHeader(http.StatusNoContent) }))
+		t.Cleanup(receiver.Close)
 		created := w.mustSend(t, w.jsonRequest(t, http.MethodPost, w.path("/api/v2/teams/:id/notification-configurations"),
 			document("notification-configurations", map[string]any{
-				"name": "key-level", "destination-type": "email", "email-addresses": []string{"on-call@example.com"},
+				"name": "key-level", "destination-type": "generic", "url": receiver.URL,
 				"enabled": true, "triggers": []string{"change_request:created"},
 			})))
 		target := "/api/v2/notification-configurations/" + dataID(t, created)
@@ -524,7 +527,8 @@ func TestOrganizationKeyLevel_Administration(t *testing.T) {
 	r := newWriteRecorder(t)
 	for _, tc := range administrationCases() {
 		t.Run(tc.name, func(t *testing.T) {
-			k := openKeyLevelRun(t, r, tc.name, nil)
+			// The team notifications deliver to a listener on this machine.
+			k := openKeyLevelRun(t, r, tc.name, map[string]string{"STACKWEAVER_NOTIFICATIONS_ALLOW_PRIVATE": "true"})
 			prepare := tc.prepare
 			if prepare == nil {
 				prepare = recordedWrite(t, tc.name).prepare

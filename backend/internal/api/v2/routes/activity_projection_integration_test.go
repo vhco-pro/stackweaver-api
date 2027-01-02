@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -121,7 +122,7 @@ func newProjectionFixtureWith(t *testing.T, shape *audittest.LegacyShape, record
 	}
 
 	rec := svcaudit.New(db)
-	ownerMeta := coreaudit.Meta{UserID: &f.owner.ID}
+	ownerMeta := coreaudit.Meta{UserID: &f.owner.ID, ActorType: new("user"), ActorDisplay: &f.owner.Email}
 	events := []coreaudit.Event{
 		svcaudit.ResourceEvent("update", "workspace", f.openWS.ID, f.openWS.Name, map[string]any{"name": "x"}, svcaudit.Scope{OrganizationID: &f.org.ID, ProjectID: &f.open.ID, WorkspaceID: &f.openWS.ID}, ownerMeta),
 		svcaudit.ResourceEvent("update", "workspace", f.closedWS.ID, f.closedWS.Name, map[string]any{"name": "y"}, svcaudit.Scope{OrganizationID: &f.org.ID, ProjectID: &f.closed.ID, WorkspaceID: &f.closedWS.ID}, ownerMeta),
@@ -161,6 +162,9 @@ type listedActivity struct {
 	PreChain   bool
 	Workspace  string
 	ProjectID  string
+	ActorType  string
+	Actor      string
+	Details    map[string]any
 }
 
 func (f *projectionFixture) list(t *testing.T, path, token string) (int, []listedActivity) {
@@ -176,12 +180,17 @@ func (f *projectionFixture) list(t *testing.T, path, token string) (int, []liste
 		Data []struct {
 			ID         string `json:"id"`
 			Attributes struct {
-				Action     string         `json:"action"`
-				Type       string         `json:"resource_type"`
-				ResourceID string         `json:"resource_id"`
-				PreChain   *bool          `json:"pre-chain"`
-				ProjectID  string         `json:"project_id"`
-				Details    map[string]any `json:"details"`
+				Action       string         `json:"action"`
+				Type         string         `json:"resource_type"`
+				ResourceID   string         `json:"resource_id"`
+				PreChain     *bool          `json:"pre-chain"`
+				ProjectID    string         `json:"project_id"`
+				ActorType    string         `json:"actor_type"`
+				ActorDisplay *string        `json:"actor_display"`
+				ActorName    string         `json:"actor_name"`
+				ActorEmail   string         `json:"actor_email"`
+				ActorFormer  bool           `json:"actor_former_member"`
+				Details      map[string]any `json:"details"`
 			} `json:"attributes"`
 		} `json:"data"`
 	}
@@ -193,10 +202,15 @@ func (f *projectionFixture) list(t *testing.T, path, token string) (int, []liste
 		if d.Attributes.PreChain == nil {
 			t.Fatalf("%s: an activity resource has no pre-chain attribute", path)
 		}
+		if d.Attributes.ActorDisplay != nil {
+			t.Fatalf("%s: an activity resource exposes actor_display", path)
+		}
 		ws, _ := d.Attributes.Details["workspace_id"].(string)
 		out[i] = listedActivity{
 			ID: d.ID, Action: d.Attributes.Action, Type: d.Attributes.Type, ResourceID: d.Attributes.ResourceID,
-			PreChain: *d.Attributes.PreChain, Workspace: ws, ProjectID: d.Attributes.ProjectID,
+			PreChain: *d.Attributes.PreChain, Workspace: ws, ProjectID: d.Attributes.ProjectID, ActorType: d.Attributes.ActorType,
+			Details: d.Attributes.Details,
+			Actor:   strings.Trim(d.Attributes.ActorName+" "+d.Attributes.ActorEmail+map[bool]string{true: " former"}[d.Attributes.ActorFormer], " "),
 		}
 	}
 	return w.Code, out
@@ -209,6 +223,337 @@ func actions(rows []listedActivity) string {
 	}
 	sort.Strings(s)
 	return strings.Join(s, ",")
+}
+
+// TestActivityVisibility proves who reads which event of an organization: the exact rows, and the total
+// that goes with them, for each kind of caller. An event about no project or workspace is for owners and
+// for the user who caused it, and a removal from a team or the organization also for those who manage
+// membership. An API key's event is for owners and its creator, whatever project it names.
+func TestActivityVisibility(t *testing.T) {
+	sfx := uuid.NewString()[:8]
+	member := func(f *projectionFixture, name string, access *models.TeamOrganizationAccess) (*models.User, []any) {
+		user := &models.User{ID: uuid.New(), ZitadelSubject: name + "-" + sfx, Email: name + "-" + sfx + "@test.local"}
+		rows := []any{user, &models.OrganizationMember{ID: uuid.New(), OrganizationID: f.org.ID, UserID: user.ID}}
+		if access != nil {
+			team := &models.Team{ID: uuid.New(), OrganizationID: f.org.ID, Name: name, Visibility: "organization"}
+			access.ID, access.TeamID = uuid.New(), team.ID
+			rows = append(rows, team, access, &models.TeamMember{ID: uuid.New(), TeamID: team.ID, UserID: user.ID})
+		}
+		return user, rows
+	}
+	var plain, reader, manager, secretManager *models.User
+	var reading *models.Team
+	shown := &models.Team{ID: uuid.New(), Name: "shown-" + sfx, Visibility: "organization"}
+	secret := &models.Team{ID: uuid.New(), Name: "secret-" + sfx, Visibility: "secret"}
+	f, _, _ := newProjectionFixtureWith(t, nil, func(f *projectionFixture) []any {
+		shown.OrganizationID, secret.OrganizationID = f.org.ID, f.org.ID
+		rows := []any{shown, secret}
+		var more []any
+		plain, more = member(f, "plain", nil)
+		rows = append(rows, more...)
+		reader, more = member(f, "reader", &models.TeamOrganizationAccess{ReadWorkspaces: true, ReadProjects: true})
+		reading, _ = more[2].(*models.Team)
+		rows = append(rows, more...)
+		manager, more = member(f, "manager", &models.TeamOrganizationAccess{ManageMembership: true})
+		rows = append(rows, more...)
+		secretManager, more = member(f, "secret-manager", &models.TeamOrganizationAccess{ManageMembership: true, AccessSecretTeams: true})
+		return append(rows, more...)
+	}, nil)
+
+	org := svcaudit.Scope{OrganizationID: &f.org.ID}
+	by := func(user *models.User) coreaudit.Meta {
+		return coreaudit.Meta{UserID: &user.ID, ActorType: new("user"), ActorDisplay: &user.Email}
+	}
+	byKey := func(user *models.User) coreaudit.Meta {
+		meta := by(user)
+		id := uuid.New()
+		meta.ActorType, meta.TokenID, meta.TokenKind, meta.AuthMethod = new("token"), &id, new("org"), new("api_key")
+		return meta
+	}
+	removal := func(action, resourceType string, id uuid.UUID) coreaudit.Event {
+		resource := id.String()
+		return coreaudit.Event{
+			Action: action, ResourceType: resourceType, Category: coreaudit.CategoryResource, OrganizationID: &f.org.ID, ResourceID: &resource, ResourceRef: &resource,
+			Details: map[string]any{"user_id": uuid.NewString(), "case": action + "/" + resourceType + "/" + resource}, Meta: coreaudit.Meta{ActorType: new("system")},
+		}
+	}
+	named := func(name string, event coreaudit.Event) coreaudit.Event {
+		event.Details["case"] = name
+		return event
+	}
+	shownRow := removal("team_sync.membership_removed", "team", shown.ID)
+	secretRow := removal("team_sync.membership_removed", "team", secret.ID)
+	leftRow := removal("team_sync.org_membership_removed", "organization", f.org.ID)
+	shownRow.Details["case"], secretRow.Details["case"], leftRow.Details["case"] = "left a visible team", "left a secret team", "left the organization"
+	move := svcaudit.WorkspaceMoveEvent(f.openWS.ID, f.openWS.Name, f.org.ID, f.closed.ID, f.open.ID, nil, map[string]any{"project": f.closed.Name}, by(f.owner))
+	openProject := svcaudit.Scope{OrganizationID: &f.org.ID, ProjectID: &f.open.ID}
+	if err := svcaudit.New(f.db).RecordAll(t.Context(), []coreaudit.Event{
+		shownRow, secretRow, leftRow, named("move", move),
+		named("credential in the open project", svcaudit.ResourceEvent("update", "git_credential", uuid.NewString(), "restricted credential", map[string]any{"grant_action": "grant"}, openProject, by(f.owner))),
+		named("credential in the open workspace", svcaudit.ResourceEvent("update", "git_credential", uuid.NewString(), "restricted credential", map[string]any{"grant_action": "grant"}, svcaudit.Scope{OrganizationID: &f.org.ID, WorkspaceID: &f.openWS.ID}, by(f.owner))),
+		named("connection in the open project", svcaudit.ResourceEvent("update", "vcs_connection", uuid.NewString(), "restricted account", map[string]any{"grant_action": "revoke"}, openProject, by(f.owner))),
+		named("before the move", svcaudit.ResourceEvent("update", "workspace", f.openWS.ID, f.openWS.Name, nil, svcaudit.Scope{OrganizationID: &f.org.ID, ProjectID: &f.closed.ID, WorkspaceID: &f.openWS.ID}, by(f.owner))),
+		named("by a key the member made", svcaudit.ResourceEvent("update", "organization", f.org.ID.String(), f.org.Name, nil, org, byKey(f.member))),
+		named("credential", svcaudit.ResourceEvent("create", "git_credential", uuid.NewString(), "restricted credential", nil, org, by(f.owner))),
+		named("settings", svcaudit.ResourceEvent("update", "organization", f.org.ID.String(), f.org.Name, nil, org, by(f.owner))),
+		named("owner's key", svcaudit.APIKeyEvent("create", uuid.New(), "owner key", org, by(f.owner))),
+		named("owner's project key", svcaudit.APIKeyEvent("create", uuid.New(), "owner project key", openProject, by(f.owner))),
+		named("member's key", svcaudit.APIKeyEvent("create", uuid.New(), "member key", org, by(f.member))),
+		named("plain's key", svcaudit.APIKeyEvent("create", uuid.New(), "plain key", org, by(plain))),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	keys := apikey.NewService(repository.NewAPIKeyRepository(f.db), repository.NewOrganizationRepository(f.db), repository.NewProjectRepository(f.db), repository.NewTeamRepository(f.db))
+	userToken := func(user *models.User) string {
+		_, token, err := keys.CreateUserToken(user.ID, "visibility", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return token
+	}
+	scopedToken := func(user *models.User, scope string) string {
+		_, token, err := keys.CreateAPIKey(user.ID, "visibility", []string{scope}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return token
+	}
+	fixtureRows := []string{"create/project/open", "update/workspace/open"}
+	ownerOnly := []string{"by a key the member made", "connection in the open project", "credential", "credential in the open project", "credential in the open workspace", "left a secret team", "left a visible team", "left the organization", "member's key", "owner's key", "owner's project key", "plain's key", "settings", "team_sync.member_removed/team/"}
+	everything := slices.Concat(fixtureRows, ownerOnly, []string{"before the move", "move with its source", "update/workspace/closed"})
+	_, teamToken, err := keys.CreateTeamToken(f.owner.ID, reading.ID, f.org.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name, token string
+		want        []string
+	}{
+		{"an owner", f.ownerTok, everything},
+		{"an owner's organization key", f.orgTok, everything},
+		{"an owner's key for one project", scopedToken(f.owner, "project:"+f.open.ID.String()+":admin"), slices.Concat(fixtureRows, []string{"move"})},
+		{"a member without a grant", userToken(plain), []string{"plain's key"}},
+		{"a member with one project", f.memberTok, slices.Concat(fixtureRows, []string{"member's key", "move"})},
+		{"a reader of every project and workspace", userToken(reader), slices.Concat(fixtureRows, []string{"before the move", "move", "update/workspace/closed"})},
+		{"the key of a team that reads every project and workspace", teamToken, slices.Concat(fixtureRows, []string{"before the move", "move", "update/workspace/closed"})},
+		{"a membership manager", userToken(manager), []string{"left a visible team", "left the organization"}},
+		{"a membership manager who sees secret teams", userToken(secretManager), []string{"left a secret team", "left a visible team", "left the organization"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := "/api/v2/activities?organization_id=" + f.org.ID.String()
+			if total := f.total(t, path+"&page[size]=2", tt.token); total != len(tt.want) {
+				t.Errorf("total = %d, want %d", total, len(tt.want))
+			}
+			label := func(rows []listedActivity) []string {
+				out := make([]string, 0, len(rows))
+				for _, r := range rows {
+					name, _ := r.Details["case"].(string)
+					switch {
+					case name == "move" && r.Details["consequences"] != nil && r.Details["source-project-id"] != nil:
+						name = "move with its source"
+					case name == "move" && (r.Details["consequences"] != nil || r.Details["source-project-id"] != nil):
+						name = "move with a part of its source"
+					case name == "":
+						place := map[string]string{f.open.ID.String(): "open", f.closed.ID.String(): "closed"}[r.ProjectID]
+						name = r.Action + "/" + r.Type + "/" + place
+					}
+					out = append(out, name)
+				}
+				sort.Strings(out)
+				return out
+			}
+			code, rows := f.list(t, path+"&page[size]=100", tt.token)
+			want := slices.Sorted(slices.Values(tt.want))
+			if got := label(rows); code != http.StatusOK || !slices.Equal(got, want) {
+				t.Errorf("organization list = %d\n got %q\nwant %q", code, got, want)
+			}
+		})
+	}
+
+	t.Run("the workspace list keeps the source of a move from its reader", func(t *testing.T) {
+		code, rows := f.list(t, "/api/v2/activities?action=move&workspace_id="+f.openWS.ID, f.memberTok)
+		if code != http.StatusOK || len(rows) != 1 || rows[0].Details["consequences"] != nil || rows[0].Details["source-project-id"] != nil {
+			t.Errorf("workspace list = %d, %+v; want the move without its source", code, rows)
+		}
+	})
+	t.Run("recent activity of a project key names no organization event", func(t *testing.T) {
+		code, rows := f.list(t, "/api/v2/activities/recent?limit=50", scopedToken(f.owner, "project:"+f.open.ID.String()+":admin"))
+		got := make([]string, 0, len(rows))
+		for _, r := range rows {
+			got = append(got, r.Action+"/"+r.Type)
+		}
+		sort.Strings(got)
+		if want := []string{"create/project", "move/workspace", "update/workspace"}; code != http.StatusOK || !slices.Equal(got, want) {
+			t.Errorf("recent = %d %q, want %q", code, got, want)
+		}
+	})
+	t.Run("a person's own log leaves out what a key they made did", func(t *testing.T) {
+		for _, path := range []string{"/api/v2/activities?page[size]=100", "/api/v2/activities/recent?limit=50"} {
+			code, rows := f.list(t, path, f.memberTok)
+			if code != http.StatusOK || len(rows) == 0 {
+				t.Errorf("%s = %d with %d rows, want the member's own", path, code, len(rows))
+			}
+			for _, r := range rows {
+				if r.Details["case"] == "by a key the member made" {
+					t.Errorf("%s lists an event of a key", path)
+				}
+			}
+		}
+	})
+}
+
+// TestActivityActors proves whom each kind of caller sees named beside an event they read: an owner
+// everybody and the organization's and teams' keys, somebody who manages membership the people of the
+// members page, and anybody else only themselves. Who left is a former member, and nobody is told that
+// who may not see the members. A page names all of its people with one query.
+func TestActivityActors(t *testing.T) {
+	sfx := uuid.NewString()[:8]
+	var reader, manager, unlisted, left *models.User
+	var reading *models.Team
+	gone := uuid.New()
+	f, _, _ := newProjectionFixtureWith(t, nil, func(f *projectionFixture) []any {
+		var rows []any
+		person := func(name string, listed bool, access *models.TeamOrganizationAccess) (*models.User, *models.Team) {
+			user := &models.User{ID: uuid.New(), ZitadelSubject: name + "-" + sfx, Name: "Name of " + name, Email: name + "-" + sfx + "@test.local"}
+			rows = append(rows, user)
+			if listed {
+				rows = append(rows, &models.OrganizationMember{ID: uuid.New(), OrganizationID: f.org.ID, UserID: user.ID})
+			}
+			if access == nil {
+				return user, nil
+			}
+			team := &models.Team{ID: uuid.New(), OrganizationID: f.org.ID, Name: name, Visibility: "organization"}
+			access.ID, access.TeamID = uuid.New(), team.ID
+			rows = append(rows, team, access, &models.TeamMember{ID: uuid.New(), TeamID: team.ID, UserID: user.ID})
+			return user, team
+		}
+		reader, reading = person("reader", true, &models.TeamOrganizationAccess{ReadWorkspaces: true, ReadProjects: true})
+		manager, _ = person("manager", true, &models.TeamOrganizationAccess{ReadWorkspaces: true, ReadProjects: true, ManageMembership: true})
+		unlisted, _ = person("unlisted", false, &models.TeamOrganizationAccess{})
+		left, _ = person("left", false, nil)
+		// Being in another organization does not make somebody a member of this one.
+		other := &models.Organization{ID: uuid.New(), Name: "other-" + sfx}
+		return append(rows, other, &models.OrganizationMember{ID: uuid.New(), OrganizationID: other.ID, UserID: left.ID})
+	}, nil)
+
+	const action = "actor_case"
+	event := func(name string, meta coreaudit.Meta) coreaudit.Event {
+		ev := svcaudit.ResourceEvent(action, "project", f.open.ID.String(), f.open.Name, nil, svcaudit.Scope{OrganizationID: &f.org.ID, ProjectID: &f.open.ID}, meta)
+		ev.Details["case"] = name
+		return ev
+	}
+	by := func(id uuid.UUID) coreaudit.Meta {
+		return coreaudit.Meta{UserID: &id, ActorType: new("user"), ActorDisplay: new("recorded@test.local")}
+	}
+	byKey := func(id uuid.UUID, kind, name string) coreaudit.Meta {
+		token := uuid.New()
+		return coreaudit.Meta{UserID: &id, ActorType: new("token"), TokenID: &token, TokenKind: &kind, ActorDisplay: &name}
+	}
+	if err := svcaudit.New(f.db).RecordAll(t.Context(), []coreaudit.Event{
+		event("owner", by(f.owner.ID)), event("reader", by(reader.ID)), event("manager", by(manager.ID)),
+		event("only in a team", by(unlisted.ID)), event("left", by(left.ID)), event("deleted", by(gone)),
+		event("reader's personal token", byKey(reader.ID, "user", "laptop")),
+		event("organization key", byKey(reader.ID, "org", "deploy key")),
+		event("team key", byKey(reader.ID, "team", "Team Token")),
+		event("job token", byKey(reader.ID, "job", "job terraform run-1 attempt 1")),
+		event("system", coreaudit.Meta{ActorType: new("system"), ActorDisplay: new("sweeper")}),
+		event("operator", coreaudit.Meta{ActorType: new("operator"), ActorDisplay: new("root")}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	keys := apikey.NewService(repository.NewAPIKeyRepository(f.db), repository.NewOrganizationRepository(f.db), repository.NewProjectRepository(f.db), repository.NewTeamRepository(f.db))
+	userToken := func(user *models.User) string {
+		_, token, err := keys.CreateUserToken(user.ID, "actors", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return token
+	}
+	_, projectToken, err := keys.CreateAPIKey(f.owner.ID, "actors", []string{"project:" + f.open.ID.String() + ":admin"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, teamToken, err := keys.CreateTeamToken(reader.ID, reading.ID, f.org.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	named := func(user *models.User) string { return strings.TrimSpace(user.Name + " " + user.Email) }
+	members := map[string]string{
+		"owner": named(f.owner), "reader": named(reader), "reader's personal token": named(reader), "manager": named(manager),
+		"left": "former", "deleted": "former",
+	}
+	everybody := maps.Clone(members)
+	everybody["only in a team"], everybody["organization key"], everybody["team key"] = named(unlisted), "deploy key", "Team Token"
+	self := map[string]string{"reader": named(reader), "reader's personal token": named(reader)}
+	for _, tt := range []struct {
+		name, token string
+		want        map[string]string
+	}{
+		{"an owner", f.ownerTok, everybody},
+		{"an owner's organization key", f.orgTok, everybody},
+		{"an owner's key for one project", projectToken, nil},
+		{"a member who manages membership", userToken(manager), members},
+		{"a reader", userToken(reader), self},
+		{"the key of a team that reads", teamToken, nil},
+		{"a member with one project", f.memberTok, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			code, rows := f.list(t, "/api/v2/activities?action="+action+"&page[size]=100&organization_id="+f.org.ID.String(), tt.token)
+			if code != http.StatusOK || len(rows) != 12 {
+				t.Fatalf("list = %d with %d events, want all 12", code, len(rows))
+			}
+			for _, row := range rows {
+				name, _ := row.Details["case"].(string)
+				if row.Actor != tt.want[name] {
+					t.Errorf("%s: actor = %q, want %q", name, row.Actor, tt.want[name])
+				}
+			}
+		})
+	}
+
+	t.Run("a filter that is no ID is refused, not ignored", func(t *testing.T) {
+		for _, path := range []string{"/api/v2/activities?organization_id=" + f.org.Name, "/api/v2/activities/recent?organization_id=" + f.org.Name, "/api/v2/activities?user_id=owner"} {
+			if code, _ := f.list(t, path, f.ownerTok); code != http.StatusBadRequest {
+				t.Errorf("%s = %d, want 400", path, code)
+			}
+		}
+	})
+	t.Run("a page looks its people up once", func(t *testing.T) {
+		var lookups int
+		if err := f.db.Callback().Query().After("gorm:query").Register("test:actors", func(tx *gorm.DB) {
+			if strings.Contains(tx.Statement.SQL.String(), "AS listed") {
+				lookups++
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = f.db.Callback().Query().Remove("test:actors") }()
+		if code, _ := f.list(t, "/api/v2/activities?page[size]=100&organization_id="+f.org.ID.String(), f.ownerTok); code != http.StatusOK || lookups != 1 {
+			t.Errorf("list = %d with %d lookups, want one", code, lookups)
+		}
+	})
+}
+
+// total reads the count a list reports beside its page.
+func (f *projectionFixture) total(t *testing.T, path, token string) int {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	f.router.ServeHTTP(rec, req)
+	var doc struct {
+		Meta struct {
+			Pagination struct {
+				Total int `json:"total-count"`
+			} `json:"pagination"`
+		} `json:"meta"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+		t.Fatalf("%s: decode: %v", path, err)
+	}
+	return doc.Meta.Pagination.Total
 }
 
 // TestActivityProjection proves AC-10: the activity surfaces keep each path's authorization and list
@@ -283,6 +628,15 @@ func TestActivityProjection(t *testing.T) {
 		_, recent := f.list(t, "/api/v2/activities/recent", f.ownerTok)
 		if strings.Contains(actions(recent), "session.created") || len(recent) == 0 {
 			t.Fatalf("recent activity: %s", actions(recent))
+		}
+		for _, row := range recent {
+			want := "user"
+			if row.PreChain {
+				want = ""
+			}
+			if row.ActorType != want {
+				t.Errorf("recent activity %s actor type = %q, want %q", row.ID, row.ActorType, want)
+			}
 		}
 	})
 

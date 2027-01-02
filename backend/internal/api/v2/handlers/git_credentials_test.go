@@ -307,6 +307,7 @@ func TestGitCredentialValidation(t *testing.T) {
 	cases := map[string]map[string]any{
 		"host with scheme":        attrs(map[string]any{"kind": "https-token", "host": "https://git.example.com", "token": "t"}),
 		"prefix with dot-dot":     attrs(map[string]any{"kind": "https-token", "host": "git.example.com", "path-prefix": "a/../b", "token": "t"}),
+		"prefix with %20":         attrs(map[string]any{"kind": "https-token", "host": "dev.azure.com", "path-prefix": "acme/My%20Project", "token": "t"}),
 		"https token missing":     attrs(map[string]any{"kind": "https-token", "host": "git.example.com"}),
 		"passphrase private key":  attrs(map[string]any{"kind": "ssh-key", "private-key": newTestPrivateKey(t, "pw")}),
 		"unparsable private key":  attrs(map[string]any{"kind": "ssh-key", "private-key": "not a key"}),

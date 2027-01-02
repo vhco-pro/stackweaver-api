@@ -163,7 +163,7 @@ func (h *CollectionsHandler) ListJobCollections(c *gin.Context) {
 	}
 	job, err := h.jobService.GetJob(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, jsonapi.TitleNotFound, "Job not found")
+		jsonapi.WriteLookupError(c, err, "Job not found")
 		return
 	}
 	hasPermission, err := h.rbacService.CheckAnsibleResourcePermission(

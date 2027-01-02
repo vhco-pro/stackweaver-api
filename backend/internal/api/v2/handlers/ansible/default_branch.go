@@ -3,6 +3,7 @@
 package ansible
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 
@@ -32,6 +33,10 @@ type defaultBranchBinding struct {
 	resource any
 	id       uuid.UUID
 	binding  vcs.RepositoryBinding
+	// later leaves it to the caller to save what the provider said about the identity, with record, once it
+	// has accepted the write.
+	later  bool
+	record func(context.Context) error
 }
 
 // defaultBranchForWrite returns the default branch and the repository name used to read it.
@@ -61,7 +66,10 @@ func defaultBranchForWrite(c *gin.Context, providers providerSource, conn *model
 	ctx := c.Request.Context()
 	name = repository
 	if tracked != nil {
-		name, err = vcs.CheckRepositoryIdentity(ctx, tracked.db, provider, conn, tracked.resource, tracked.id, tracked.binding)
+		name, tracked.record, err = vcs.ConfirmRepositoryIdentity(ctx, tracked.db, provider, conn, tracked.resource, tracked.id, tracked.binding)
+		if err == nil && !tracked.later {
+			err = tracked.record(ctx)
+		}
 		if err != nil {
 			return refuse(err.Error())
 		}

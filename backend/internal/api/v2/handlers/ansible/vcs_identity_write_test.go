@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/michielvha/stackweaver/backend/internal/api/keyqueue"
 	"github.com/michielvha/stackweaver/core/models"
 	"github.com/michielvha/stackweaver/core/services/vcs"
 	"github.com/stretchr/testify/require"
@@ -55,6 +56,47 @@ func TestDefaultBranchFollowsRepositoryIdentity(t *testing.T) {
 			require.Equal(t, "tracked-default", kind.stored(t, f, id))
 		})
 	}
+}
+
+// A cleared branch asks the provider for the repository's default one, which can find the repository renamed.
+// The new name is saved with the edit: an edit refused because the inventory is busy saves nothing.
+func TestRefusedInventoryEditSavesNoRename(t *testing.T) {
+	t.Setenv("SERVER_WRITE_TIMEOUT", "600ms") // an edit waits for a third of it
+	f := setupDefaultBranch(t)
+	f.provider.branches["acme/new"] = "tracked-default"
+	require.NoError(t, f.db.Model(&models.VCSConnection{}).Where("id = ?", f.connection).Update("account_name", "acme").Error)
+	f.inventory.providers = contractProviders{provider: ansibleRepositoryLookup{f.provider}}
+	queue := keyqueue.New("inventory", keyqueue.Options{})
+	f.inventory.SetInventoryQueue(queue)
+	var kind defaultBranchKind
+	for _, k := range defaultBranchKinds() {
+		if k.collection == "inventories" {
+			kind = k
+		}
+	}
+	id := f.created(t, kind, "renamed-repository", map[string]any{kind.repository: "acme/old", kind.branch: "production"})
+	row := f.db.Table("ansible_inventories").Where("id = ?", id).Session(&gorm.Session{})
+	require.NoError(t, row.Updates(map[string]any{"vcs_repository_id": "42", "vcs_repository_status": "repository-not-found"}).Error)
+	type binding struct{ VCSRepositoryCurrent, VCSRepositoryStatus *string }
+	stored := func() (b binding) {
+		t.Helper()
+		require.NoError(t, row.Take(&b).Error)
+		return b
+	}
+	before := stored()
+	edit := func() (int, []byte) {
+		return f.call(t, http.MethodPatch, kind.item+id, neighbourDocument(t, kind.resourceType, map[string]any{kind.branch: ""}, nil, nil))
+	}
+	require.NoError(t, queue.Do(t.Context(), id, func() {
+		status, body := edit()
+		require.Equal(t, http.StatusServiceUnavailable, status, "%s", body)
+	}))
+	require.Equal(t, before, stored(), "the refused edit changed the repository's identity")
+
+	status, body := edit()
+	require.Equal(t, http.StatusOK, status, "%s", body)
+	require.Equal(t, binding{VCSRepositoryCurrent: new("acme/new")}, stored())
+	require.Contains(t, string(body), `"vcs-repository-current":"acme/new"`)
 }
 
 func TestAnsibleRepositoryIdentityAPI(t *testing.T) {

@@ -542,7 +542,7 @@ func (h *PlaybookHandler) ListPlaybooksByOrganization(c *gin.Context) {
 	orgName := c.Param("name")
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -586,7 +586,7 @@ func (h *PlaybookHandler) GetPlaybook(c *gin.Context) {
 
 	playbook, err := h.playbookRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Playbook not found")
+		jsonapi.WriteLookupError(c, err, "Playbook not found")
 		return
 	}
 
@@ -634,7 +634,7 @@ func (h *PlaybookHandler) CreatePlaybookByOrganization(c *gin.Context) {
 	orgName := c.Param("name")
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -786,7 +786,7 @@ func (h *PlaybookHandler) UpdatePlaybook(c *gin.Context) {
 	// The project a playbook belongs to never changes, so this read only serves the permission check.
 	current, err := h.playbookRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Playbook not found")
+		jsonapi.WriteLookupError(c, err, "Playbook not found")
 		return
 	}
 
@@ -1106,7 +1106,7 @@ func (h *PlaybookHandler) DeletePlaybook(c *gin.Context) {
 	// Fetch playbook to get ProjectID for RBAC check
 	playbook, err := h.playbookRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Playbook not found")
+		jsonapi.WriteLookupError(c, err, "Playbook not found")
 		return
 	}
 
@@ -1206,7 +1206,7 @@ func (h *PlaybookHandler) SyncPlaybook(c *gin.Context) {
 
 	playbook, err := h.playbookRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Playbook not found")
+		jsonapi.WriteLookupError(c, err, "Playbook not found")
 		return
 	}
 
@@ -1343,7 +1343,7 @@ func (h *PlaybookHandler) ListTemplatesByOrganization(c *gin.Context) {
 	orgName := c.Param("name")
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -1400,37 +1400,48 @@ func (h *PlaybookHandler) GetTemplate(c *gin.Context) {
 		jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "Invalid job template ID")
 		return
 	}
-
-	template, err := h.templateRepo.GetByID(id)
-	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Job template not found")
-		return
-	}
-
-	// RBAC: check resource-level read permission
 	user, err := h.authService.GetUserFromContext(c)
 	if err != nil {
 		jsonapi.WriteError(c, http.StatusUnauthorized, "Unauthorized", "Authentication required")
 		return
 	}
-	hasPermission, err := h.rbacService.CheckAnsibleResourcePermission(
-		c.Request.Context(),
-		user.ID,
-		rbac.ResourceTypeAnsibleJobTemplate,
-		template.ID.String(),
-		rbac.PermissionAnsibleJobTemplateRead,
-		&template.ProjectID,
-	)
+
+	template, err := h.templateRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusInternalServerError, "Internal Server Error", "Failed to check permissions")
+		if !jsonapi.LookupNamesNoRecord(err) {
+			// Only a caller who may read the template is told that it could not be read.
+			row, rowErr := h.templateRepo.GetOwnRow(c.Request.Context(), id)
+			if rowErr != nil {
+				jsonapi.WriteLookupError(c, rowErr, "Job template not found")
+				return
+			}
+			if !h.authorizeTemplateRead(c, user.ID, row) {
+				return
+			}
+		}
+		jsonapi.WriteLookupError(c, err, "Job template not found")
 		return
 	}
-	if !hasPermission {
-		apierror.RefuseInProject(c, h.rbacService, user.ID, template.ProjectID, "You do not have permission to view this job template", "Job template not found")
+	if !h.authorizeTemplateRead(c, user.ID, template) {
 		return
 	}
 
 	h.writeTemplate(c, user.ID, http.StatusOK, template)
+}
+
+// authorizeTemplateRead checks that the caller may read the job template, and answers a refusal.
+func (h *PlaybookHandler) authorizeTemplateRead(c *gin.Context, userID uuid.UUID, template *models.AnsibleJobTemplate) bool {
+	allowed, err := h.rbacService.CheckAnsibleResourcePermission(c.Request.Context(), userID,
+		rbac.ResourceTypeAnsibleJobTemplate, template.ID.String(), rbac.PermissionAnsibleJobTemplateRead, &template.ProjectID)
+	if err != nil {
+		jsonapi.WriteError(c, http.StatusInternalServerError, "Internal Server Error", "Failed to check permissions")
+		return false
+	}
+	if !allowed {
+		apierror.RefuseInProject(c, h.rbacService, userID, template.ProjectID, "You do not have permission to view this job template", "Job template not found")
+		return false
+	}
+	return true
 }
 
 // CreateTemplateByOrganization creates a new job template (org-scoped, TFE-compatible pattern)
@@ -1439,7 +1450,7 @@ func (h *PlaybookHandler) CreateTemplateByOrganization(c *gin.Context) {
 	orgName := c.Param("name")
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -1875,7 +1886,7 @@ func (h *PlaybookHandler) UpdateTemplate(c *gin.Context) {
 	// The project a template belongs to never changes, so this read only serves the permission check.
 	current, err := h.templateRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Job template not found")
+		jsonapi.WriteLookupError(c, err, "Job template not found")
 		return
 	}
 
@@ -2367,7 +2378,7 @@ func (h *PlaybookHandler) DeleteTemplate(c *gin.Context) {
 	// Fetch template to get ProjectID for RBAC check
 	template, err := h.templateRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Job template not found")
+		jsonapi.WriteLookupError(c, err, "Job template not found")
 		return
 	}
 

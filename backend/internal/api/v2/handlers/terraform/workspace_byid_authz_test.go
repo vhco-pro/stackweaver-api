@@ -21,6 +21,9 @@
 package terraform
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -31,12 +34,148 @@ import (
 	"github.com/google/uuid"
 	"github.com/michielvha/stackweaver/backend/internal/services/auth"
 	"github.com/michielvha/stackweaver/backend/internal/services/rbac"
+	coreaudit "github.com/michielvha/stackweaver/core/audit"
 	"github.com/michielvha/stackweaver/core/dbtest"
 	"github.com/michielvha/stackweaver/core/dbtest/testschema"
 	"github.com/michielvha/stackweaver/core/models"
 	"github.com/michielvha/stackweaver/core/repository"
+	"github.com/michielvha/stackweaver/core/runnercontract"
+	"github.com/michielvha/stackweaver/core/services/state"
 	"gorm.io/gorm"
 )
+
+type workspaceUpdateRecorder struct {
+	coreaudit.Recorder
+	events []coreaudit.Event
+}
+
+func (r *workspaceUpdateRecorder) Record(_ context.Context, event coreaudit.Event) error {
+	r.events = append(r.events, event)
+	return nil
+}
+
+func (r *workspaceUpdateRecorder) WithTx(*gorm.DB) coreaudit.Recorder { return r }
+
+func TestWorkspaceUpdateByIDRecordsDescription(t *testing.T) {
+	f := setupWorkspaceByIDAuthzFixture(t)
+	for _, tc := range []struct{ name, description, attributes string }{
+		{"DescriptionOnly", "audit check", `"description":"audit check"`},
+		{"WithVCSSettings", "audit check with VCS", `"description":"audit check with VCS","vcs-repo":null`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := &workspaceUpdateRecorder{}
+			f.h.recorder = recorder
+			body := `{"data":{"type":"workspaces","attributes":{` + tc.attributes + `}}}`
+			for attempt := 1; attempt <= 2; attempt++ {
+				response := wsAuthzRecord(t, f, http.MethodPatch, "/workspaces/"+f.workspaceID, body, f.owner.ID)
+				if response.Code != http.StatusOK {
+					t.Fatalf("description update %d: %d %s", attempt, response.Code, response.Body.String())
+				}
+				var stored models.Workspace
+				if err := f.db.First(&stored, "id = ?", f.workspaceID).Error; err != nil {
+					t.Fatal(err)
+				}
+				if stored.Description != tc.description {
+					t.Fatalf("stored description = %q, want %q", stored.Description, tc.description)
+				}
+				if len(recorder.events) != 1 {
+					t.Fatalf("after description update %d, recorded %d events, want 1", attempt, len(recorder.events))
+				}
+			}
+			event := recorder.events[0]
+			if event.Action != "update" || event.ResourceType != "workspace" ||
+				event.OrganizationID == nil || *event.OrganizationID != f.org.ID ||
+				event.ProjectID == nil || *event.ProjectID != f.project.ID ||
+				event.Details["workspace_id"] != f.workspaceID || event.Details["description"] != tc.description {
+				t.Errorf("workspace update event = %+v", event)
+			}
+		})
+	}
+}
+
+func TestWorkspaceUpdateRecordsSettings(t *testing.T) {
+	for _, route := range []string{"ByID", "ByName"} {
+		t.Run(route, func(t *testing.T) {
+			f := setupWorkspaceByIDAuthzFixture(t)
+			path := "/workspaces/" + f.workspaceID
+			if route == "ByName" {
+				f.router.PATCH("/organizations/:name/workspaces/:workspace_name", f.h.Update)
+				path = "/organizations/" + f.org.Name + "/workspaces/wsA"
+			}
+
+			binding := configureHostedBinding(t, "audit-binding")
+			image := &models.RunImage{OrganizationID: f.org.ID, Name: "audit-image", Kind: models.RunImageKindTofu, Image: "example.com/audit:1"}
+			if err := f.db.Create(image).Error; err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := f.db.Delete(image).Error; err != nil {
+					t.Error(err)
+				}
+			})
+
+			capacity, err := state.NewPublicationCapacity(
+				state.PublicationBudget{MemoryBytes: 32 << 30, ScratchBytes: 2 << 30, Operations: 1},
+				[]runnercontract.PublicationProfile{{Name: runnercontract.PublicationLarge, Qualification: "large-fixture"}},
+				func(runnercontract.PublicationProfile) bool { return true },
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.h.stateRecoveryService = &state.Service{}
+			f.h.stateRecoveryService.SetPublicationCapacity(capacity)
+
+			for _, tc := range []struct {
+				name, patch, key, value string
+				retry                   bool
+			}{
+				{"IdentityBinding", fmt.Sprintf(`"attributes":{"identity-binding-id":%q}`, binding), "identity_binding_id", fmt.Sprintf("%q", binding), true},
+				{"ClearIdentityBinding", `"attributes":{"identity-binding-id":null}`, "identity_binding_id", "null", true},
+				{"RunImage", fmt.Sprintf(`"attributes":{"run-image-id":%q,"vcs-repo":null}`, image.ID), "run_image_id", fmt.Sprintf("%q", image.ID), true},
+				{"PublicationProfile", `"attributes":{"state-publication-profile":"large"}`, "state_publication_profile", `"large"`, true},
+				{"TagBindings", `"relationships":{"tag-bindings":{"data":[{"type":"tag-bindings","attributes":{"key":"team","value":"private-audit-canary"}}]}}`, "tag_binding_keys", `["team"]`, false},
+				{"ClearTagBindings", `"relationships":{"tag-bindings":{"data":[]}}`, "tag_binding_keys", `[]`, false},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					recorder := &workspaceUpdateRecorder{}
+					f.h.recorder = recorder
+					patch := func() {
+						t.Helper()
+						body := `{"data":{"type":"workspaces",` + tc.patch + `}}`
+						response := wsAuthzRecord(t, f, http.MethodPatch, path, body, f.owner.ID)
+						if response.Code != http.StatusOK {
+							t.Fatalf("PATCH %s = %d %s", path, response.Code, response.Body.String())
+						}
+					}
+					patch()
+					if len(recorder.events) != 1 {
+						t.Fatalf("recorded %d events, want 1", len(recorder.events))
+					}
+					event := recorder.events[0]
+					change, present := event.Details[tc.key]
+					got, err := json.Marshal(change)
+					if err != nil {
+						t.Fatal(err)
+					}
+					details, err := json.Marshal(event.Details)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if event.Action != "update" || event.Details["workspace_id"] != f.workspaceID ||
+						!present || string(got) != tc.value || strings.Contains(string(details), "private-audit-canary") {
+						t.Errorf("workspace update details = %s, want %s = %s", details, tc.key, tc.value)
+					}
+					if tc.retry {
+						patch()
+						if len(recorder.events) != 1 {
+							t.Errorf("recorded %d events after a retry, want 1", len(recorder.events))
+						}
+					}
+				})
+			}
+		})
+	}
+}
 
 type wsAuthzFixture struct {
 	db          *gorm.DB
@@ -110,7 +249,7 @@ func setupWorkspaceByIDAuthzFixture(t *testing.T) *wsAuthzFixture {
 		nil,                             // poolRepo - unused on the gated paths
 		repository.NewRunRepository(db), // runRepo - a workspace read names its current assessment result
 		authService,
-		nil, // activityService - by-ID handlers don't log
+		nil, // activityService
 		rbacService,
 		nil, // vcsRegistry - maybeRegisterADOWebhook is nil-safe
 		db,

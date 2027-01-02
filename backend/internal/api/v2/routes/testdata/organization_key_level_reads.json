@@ -1996,7 +1996,7 @@
     "read": 200,
     "write": 200,
     "admin": 200,
-    "body": "ok"
+    "body": "ok\n"
   },
   "/api/v2/ansible/playbooks/:id": {
     "read": 200,
@@ -17284,7 +17284,13 @@
     "body": {
       "data": {
         "attributes": {
-          "access": "write"
+          "access": "write",
+          "run-tasks": false,
+          "runs": "apply",
+          "sentinel-mocks": "none",
+          "state-versions": "write",
+          "variables": "write",
+          "workspace-locking": true
         },
         "id": "\u003cuuid\u003e",
         "links": {

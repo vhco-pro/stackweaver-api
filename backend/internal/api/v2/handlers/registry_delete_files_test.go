@@ -80,7 +80,7 @@ func TestRegistryDelete_RemovesFiles(t *testing.T) {
 				remove = f.deleteModuleRequest(t, module, version)
 			} else {
 				provider := f.provider(t, "delete")
-				req, _ := f.providerRequest(t, provider, "amd64", []byte("private binary"), false)
+				req, _ := f.providerRequest(t, provider, "amd64", providerArchive("private binary"), false)
 				if kind == "provider version" {
 					req.URL.Path = strings.Replace(req.URL.Path, "/versions/1.0.0/", "/versions/v1.0.0/", 1)
 				}
@@ -107,7 +107,7 @@ func TestRegistryDelete_RemovesFiles(t *testing.T) {
 			if strings.HasPrefix(kind, "provider") {
 				sibling := &models.Provider{ID: uuid.New(), OrganizationID: f.org.ID, Name: "delete", Namespace: f.org.Name, RegistryName: "public"}
 				registryTestInsert(t, f.db, sibling)
-				req, _ := f.providerRequest(t, sibling, "amd64", []byte("public binary"), false)
+				req, _ := f.providerRequest(t, sibling, "amd64", providerArchive("public binary"), false)
 				expectRegistryStatus(t, router, req, http.StatusCreated)
 			}
 			before, keysBefore := registryStorageState(t, f.db, f.org.ID, store)
@@ -237,7 +237,7 @@ func TestRegistryDelete_DuringAPublish(t *testing.T) {
 			var survivingModuleID uuid.UUID
 			if strings.HasPrefix(kind, "provider") {
 				provider := f.provider(t, "race")
-				upload, _ = f.providerRequest(t, provider, "amd64", []byte("binary"), false)
+				upload, _ = f.providerRequest(t, provider, "amd64", providerArchive("binary"), false)
 				remove = f.deleteProviderRequest(t, provider, false)
 				if kind == "provider version" {
 					remove.URL.Path += "/versions/1.0.0"
@@ -359,7 +359,7 @@ func TestRegistryStorageLimit_DeletesFail(t *testing.T) {
 	var sizes []int64
 	for _, name := range []string{"first", "other", "third"} {
 		provider := f.provider(t, name)
-		req, size := f.providerRequest(t, provider, "amd64", []byte("binary"), false)
+		req, size := f.providerRequest(t, provider, "amd64", providerArchive("binary"), false)
 		providers, uploads, sizes = append(providers, provider), append(uploads, req), append(sizes, size)
 	}
 	limit := sizes[0] + sizes[1]

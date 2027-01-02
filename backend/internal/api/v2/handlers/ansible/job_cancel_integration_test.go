@@ -64,7 +64,7 @@ func TestJobCancelRefusals(t *testing.T) {
 	t.Run("read error is not a missing job", func(t *testing.T) {
 		failReads(t, func() bool { return true })
 		rec := cancel()
-		require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
 		require.NotContains(t, rec.Body.String(), "injected")
 	})
 	t.Run("canceled job that cannot be read again", func(t *testing.T) {

@@ -115,16 +115,19 @@ func (h *ChangeRequestHandlerV2) authWorkspace(c *gin.Context, workspaceID strin
 		crError(c, http.StatusUnauthorized, "Unauthorized", "Authentication required")
 		return nil, nil
 	}
-	ws, err := h.workspaceRepo.GetByID(workspaceID)
-	if err != nil {
-		crError(c, http.StatusNotFound, "Not Found", missing)
-		return nil, nil
-	}
 	perm := rbac.PermissionWorkspaceRead
 	if write {
 		perm = rbac.PermissionWorkspaceWrite
 	}
-	if h.canAccessWorkspace(c.Request.Context(), user.ID, ws, perm) {
+	allowed := func(ws *models.Workspace) bool {
+		return h.canAccessWorkspace(c.Request.Context(), user.ID, ws, perm)
+	}
+	ws, err := h.workspaceRepo.GetByID(workspaceID)
+	if err != nil {
+		writeWorkspaceLoadError(c, err, h.workspaceRepo, h.rbacService, workspaceID, missing, allowed)
+		return nil, nil
+	}
+	if allowed(ws) {
 		return ws, user
 	}
 	apierror.RefuseInProject(c, h.rbacService, user.ID, ws.ProjectID, "You do not have permission to access this workspace's change requests", missing)
@@ -154,7 +157,7 @@ func (h *ChangeRequestHandlerV2) authOrgManageWorkspaces(c *gin.Context) (*model
 	}
 	org, err := h.orgRepo.GetByName(c.Param("name"))
 	if err != nil {
-		crError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return nil, false
 	}
 	ok, err := h.rbacService.CheckOrgManageWorkspaces(c.Request.Context(), user.ID, org.ID)
@@ -224,10 +227,10 @@ func (h *ChangeRequestHandlerV2) BulkActions(c *gin.Context) {
 	// the whole batch rather than filing a partial set the caller cannot reason about.
 	crs := make([]*models.ChangeRequest, 0, len(a.TargetIDs))
 	for _, wsID := range a.TargetIDs {
-		ws, err := h.workspaceRepo.GetByID(wsID)
+		ws, err := h.workspaceRepo.GetInOrganization(c.Request.Context(), wsID, org.ID)
 		// A workspace of another organization is not found here, as one that does not exist.
-		if err != nil || ws.Project.OrganizationID != org.ID {
-			crError(c, http.StatusNotFound, "Not Found", "Workspace "+wsID+" not found")
+		if err != nil {
+			jsonapi.WriteLookupError(c, err, "Workspace "+wsID+" not found")
 			return
 		}
 		crs = append(crs, &models.ChangeRequest{
@@ -310,7 +313,7 @@ func (h *ChangeRequestHandlerV2) ListByOrganization(c *gin.Context) {
 func (h *ChangeRequestHandlerV2) loadForCaller(c *gin.Context, write bool) (*models.ChangeRequest, bool) {
 	cr, err := h.repo.GetByID(c.Param("id"))
 	if err != nil {
-		crError(c, http.StatusNotFound, "Not Found", "Change request not found")
+		jsonapi.WriteLookupError(c, err, "Change request not found")
 		return nil, false
 	}
 	if ws, _ := h.authWorkspace(c, cr.WorkspaceID, write, "Change request not found"); ws == nil {
@@ -364,7 +367,7 @@ func (h *ChangeRequestHandlerV2) Archive(c *gin.Context) {
 func (h *ChangeRequestHandlerV2) Delete(c *gin.Context) {
 	cr, err := h.repo.GetByID(c.Param("id"))
 	if err != nil {
-		crError(c, http.StatusNotFound, "Not Found", "Change request not found")
+		jsonapi.WriteLookupError(c, err, "Change request not found")
 		return
 	}
 	user, err := h.authService.GetUserFromContext(c)
@@ -374,7 +377,7 @@ func (h *ChangeRequestHandlerV2) Delete(c *gin.Context) {
 	}
 	ws, err := h.workspaceRepo.GetByID(cr.WorkspaceID)
 	if err != nil {
-		crError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 	ok, err := h.rbacService.CheckOrgManageWorkspaces(c.Request.Context(), user.ID, ws.Project.OrganizationID)

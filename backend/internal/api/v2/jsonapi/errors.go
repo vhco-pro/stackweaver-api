@@ -25,6 +25,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/michielvha/logger"
 	"github.com/michielvha/stackweaver/backend/internal/services/failure"
+	"github.com/michielvha/stackweaver/core/storage"
 	"gorm.io/gorm"
 )
 
@@ -138,23 +139,6 @@ func WriteErrorNoDetail(c *gin.Context, code int, title string) {
 	}}})
 }
 
-// LookupNamesNoRecord reports whether the lookup found no match or PostgreSQL
-// could not read the ID as the column's type (22P02) or as text (22021).
-func LookupNamesNoRecord(err error) bool {
-	pgErr, ok := errors.AsType[*pgconn.PgError](err)
-	return errors.Is(err, gorm.ErrRecordNotFound) || ok && (pgErr.Code == "22P02" || pgErr.Code == "22021")
-}
-
-// WriteLookupError answers a missing record with 404 and a failed lookup with 503.
-func WriteLookupError(c *gin.Context, err error, notFoundDetail string) {
-	if LookupNamesNoRecord(err) {
-		WriteError(c, http.StatusNotFound, TitleNotFound, notFoundDetail)
-		return
-	}
-	logger.Errorf("looking up a resource for %s %s: %s", c.Request.Method, c.FullPath(), failure.Class(err))
-	WriteError(c, http.StatusServiceUnavailable, "Service Unavailable", "The resource could not be looked up. Try again.")
-}
-
 // RegistryErrorDocument is the Terraform Registry Protocol error shape: an array of plain
 // strings rather than JSON:API objects.
 //
@@ -173,19 +157,51 @@ func WriteRegistryError(c *gin.Context, code int, messages ...string) {
 	c.JSON(code, RegistryErrorDocument{Errors: messages})
 }
 
-// WriteRegistryLookupError maps a lookup failure onto the registry protocol (#757).
-//
-// Two rules, both learned from fixtures that recorded the violation. Not-found is 404 - the
-// golden harness caught /v1/modules/:namespace answering 500 for a namespace that simply had no
-// modules. And err.Error() never reaches the body: the same fixture carried the raw GORM string
-// "record not found" verbatim, which tells an external caller about our persistence layer and
-// nothing about their request.
-func WriteRegistryLookupError(c *gin.Context, err error, notFoundMsg, failureMsg string) {
-	if errors.Is(err, gorm.ErrRecordNotFound) {
+// LookupNamesNoRecord reports whether the lookup found nothing or the supplied ID
+// cannot be represented by the PostgreSQL column it names.
+func LookupNamesNoRecord(err error) bool {
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	return errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, storage.ErrNotFound) ||
+		ok && (pgErr.Code == "22P02" || pgErr.Code == "22021")
+}
+
+// LookupErrorStatus classifies a lookup failure and logs only its class.
+func LookupErrorStatus(c *gin.Context, err error) int {
+	if LookupNamesNoRecord(err) {
+		return http.StatusNotFound
+	}
+	logger.Errorf("looking up a resource for %s %s: %s", c.Request.Method, c.FullPath(), failure.Class(err))
+	return http.StatusServiceUnavailable
+}
+
+// LookupUnavailableDetail is the client-facing detail for a failed lookup.
+const LookupUnavailableDetail = "The resource could not be looked up. Try again."
+
+// WriteLookupError answers a lookup failure using the JSON:API error format.
+func WriteLookupError(c *gin.Context, err error, notFoundDetail string) {
+	if LookupErrorStatus(c, err) == http.StatusNotFound {
+		WriteError(c, http.StatusNotFound, TitleNotFound, notFoundDetail)
+		return
+	}
+	WriteError(c, http.StatusServiceUnavailable, http.StatusText(http.StatusServiceUnavailable), LookupUnavailableDetail)
+}
+
+// WriteLookupErrorNoDetail preserves the title-only response for an absent resource.
+func WriteLookupErrorNoDetail(c *gin.Context, err error, notFoundTitle string) {
+	if LookupErrorStatus(c, err) == http.StatusNotFound {
+		WriteErrorNoDetail(c, http.StatusNotFound, notFoundTitle)
+		return
+	}
+	WriteError(c, http.StatusServiceUnavailable, http.StatusText(http.StatusServiceUnavailable), LookupUnavailableDetail)
+}
+
+// WriteRegistryLookupError uses the registry protocol's error format.
+func WriteRegistryLookupError(c *gin.Context, err error, notFoundMsg string) {
+	if LookupErrorStatus(c, err) == http.StatusNotFound {
 		WriteRegistryError(c, http.StatusNotFound, notFoundMsg)
 		return
 	}
-	WriteRegistryError(c, http.StatusInternalServerError, failureMsg)
+	WriteRegistryError(c, http.StatusServiceUnavailable, LookupUnavailableDetail)
 }
 
 // AbortError writes the error and stops the handler chain, for use from middleware.

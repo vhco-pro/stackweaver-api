@@ -16,6 +16,8 @@ type Members struct {
 	Submodules *[]Submodule `json:"submodules,omitempty"`
 	// LFSPointerCount is how many captured files are Git LFS pointers.
 	LFSPointerCount *int `json:"lfs-pointer-count,omitempty"`
+	// FromTag is true when the configured branch name is a tag of the repository. It is absent otherwise.
+	FromTag bool `json:"from-tag,omitempty"`
 }
 
 // Submodule is one cloned submodule: where it is in the repository, the host and path of its address,
@@ -35,7 +37,7 @@ func Of(stored datatypes.JSON) Members {
 	if manifest == nil {
 		return Members{}
 	}
-	members := Members{LFSPointerCount: &manifest.LFSPointerCount}
+	members := Members{LFSPointerCount: &manifest.LFSPointerCount, FromTag: manifest.FromTag}
 	if manifest.Submodules != nil {
 		submodules := make([]Submodule, len(manifest.Submodules))
 		for i, s := range manifest.Submodules {

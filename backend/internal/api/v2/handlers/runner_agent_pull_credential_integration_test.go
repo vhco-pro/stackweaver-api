@@ -188,6 +188,26 @@ func TestPullCredential_TheAdmittedLauncherGetsTheRecordedImagesCredential(t *te
 	}
 }
 
+func TestPullCredential_RegistryEditKeepsTheAdmittedImage(t *testing.T) {
+	f := setupPullCredentialFixture(t)
+	image, _ := f.seedImage(t, false, "")
+	_, credential := f.seedImage(t, true, "registry-password")
+	run := f.imageRun(t, f.runnerA1, image)
+	f.admit(t, "a1", run.ID, "first")
+	if err := f.db.Model(&models.RunImage{}).Where("id = ?", image.ID).Updates(map[string]any{
+		"image": "other.example.com/acme/tofu:2", "registry_credential_id": credential.ID,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	code, token := f.mintJobToken(t, f.r, f.svc, "a1", run.ID, "retry")
+	if code != http.StatusOK || token.Image == nil || token.Image.Ref != image.Reference() || token.Image.PullCredential {
+		t.Fatalf("retry status = %d, image = %+v, want the admitted image without the other registry's credential", code, token.Image)
+	}
+	if code, _ := f.pull(t, "a1", run.ID, token.Attempt); code != http.StatusNotFound {
+		t.Errorf("pull credential returned %d, want 404 for the admitted registry", code)
+	}
+}
+
 func TestPullCredential_RefusedWithoutAnAdmittedCurrentAttempt(t *testing.T) {
 	f := setupPullCredentialFixture(t)
 	img, _ := f.seedImage(t, true, "s3cret")

@@ -23,8 +23,8 @@ const (
 	zeroCommit = "0000000000000000000000000000000000000000"
 )
 
-// deliveries is a dispatcher whose GitHub answers one comparison per "base...head", and an outage
-// for any other.
+// deliveries is a dispatcher whose GitHub answers one comparison per "base...head", names the commit
+// under "main" as the branch's head, and has an outage for anything else.
 func deliveries(t *testing.T, db *gorm.DB, comparisons map[string]string) *Dispatcher {
 	t.Helper()
 	mux := http.NewServeMux()
@@ -35,6 +35,14 @@ func deliveries(t *testing.T, db *gorm.DB, comparisons map[string]string) *Dispa
 			return
 		}
 		_, _ = fmt.Fprint(w, body)
+	})
+	mux.HandleFunc("GET /repos/{owner}/{repo}/branches/main", func(w http.ResponseWriter, _ *http.Request) {
+		head, ok := comparisons["main"]
+		if !ok {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"commit":{"sha":%q}}`, head)
 	})
 	d := newDispatcher(db)
 	d.Polls = repository.NewVCSPollRepository(db)
@@ -124,6 +132,52 @@ func TestDeliverPushIgnoresAnOlderCommit(t *testing.T) {
 		t.Errorf("recorded %d events, the last %s %q; want the older one ignored naming %s", len(events), e.Status, e.Message, commitB)
 	}
 	f.at(t, d, repo, commitB, true)
+}
+
+// The push of a commit that a force push replaced can arrive after the force push. It is the older one
+// while the branch holds the commit handled last and no longer its own.
+func TestDeliverPushIgnoresAReplacedCommit(t *testing.T) {
+	const diverged = `{"status":"diverged"}`
+	for _, tc := range []struct {
+		name    string
+		answers map[string]string
+		ignored bool
+	}{
+		{"the branch is at the later commit", map[string]string{"main": commitB, commitA + "..." + commitB: diverged}, true},
+		{"the branch went on from the later commit", map[string]string{
+			"main": commitC, commitA + "..." + commitC: diverged, commitB + "..." + commitC: `{"status":"ahead"}`,
+		}, true},
+		{"the branch is at the delivered commit", map[string]string{"main": commitA}, false},
+		{"the branch went on from the delivered commit", map[string]string{"main": commitC, commitA + "..." + commitC: `{"status":"ahead"}`}, false},
+		{"the branch holds neither", map[string]string{"main": commitC, commitA + "..." + commitC: diverged, commitB + "..." + commitC: diverged}, false},
+		{"the provider does not say where the branch is", map[string]string{}, false},
+		{"the provider does not compare with the branch", map[string]string{"main": commitC}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := testDB(t)
+			repo := "acme/dispatch-" + uuid.NewString()[:8]
+			f := newTenant(t, db, repo)
+			tc.answers[commitB+"..."+commitA] = diverged
+			d := deliveries(t, db, tc.answers)
+			if _, err := d.DeliverPush(t.Context(), push(repo, commitB, Target{Connection: f.conn})); err != nil {
+				t.Fatal(err)
+			}
+			before := f.did(t, db)
+			deliver(t, d, f, repo, zeroCommit, commitA)
+			after := f.did(t, db)
+			if tc.ignored {
+				if after != before {
+					t.Errorf("did %+v after the replaced commit's delivery, want %+v as before", after, before)
+				}
+				f.at(t, d, repo, commitB, true)
+				return
+			}
+			if after.runs != before.runs+1 {
+				t.Errorf("%d runs after the delivery, want %d", after.runs, before.runs+1)
+			}
+			f.at(t, d, repo, commitA, true)
+		})
+	}
 }
 
 // A delivery that cannot be compared is dispatched all the same and leaves the checkpoint to a poll.

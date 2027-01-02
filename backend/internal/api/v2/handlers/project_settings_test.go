@@ -102,6 +102,15 @@ func TestApplyProjectRunDefaults(t *testing.T) {
 		}
 	})
 
+	for _, version := range []string{"latest", "~> 1.9", "1.9"} {
+		t.Run("the version "+version+" is rejected", func(t *testing.T) {
+			p := &models.Project{TofuVersion: "1.9.0"}
+			if _, ok := h.applyProjectSettings(p, projectSettingsAttrs{TofuVersion: &version}); ok || p.TofuVersion != "1.9.0" {
+				t.Fatalf("accepted = %t with version %q, want the stored one kept", ok, p.TofuVersion)
+			}
+		})
+	}
+
 	t.Run("an empty version resets to inherit", func(t *testing.T) {
 		p := &models.Project{TofuVersion: "1.9.0"}
 		if _, ok := h.applyProjectSettings(p, projectSettingsAttrs{TofuVersion: strPtr("")}); !ok {

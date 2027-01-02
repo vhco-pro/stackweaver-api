@@ -8,11 +8,16 @@
 package vcsdispatch
 
 import (
+	"context"
+	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/michielvha/stackweaver/backend/internal/api/keyqueue"
 	"github.com/michielvha/stackweaver/core/dbtest"
 	"github.com/michielvha/stackweaver/core/dbtest/testschema"
 	"github.com/michielvha/stackweaver/core/models"
@@ -411,4 +416,85 @@ func TestPolledPushRequestsItsCapture(t *testing.T) {
 		"the polled push should request its capture in the same transaction as the run")
 	require.Equal(t, &f.workspace.ProjectID, capture.ProjectID)
 	require.Equal(t, f.org.ID, capture.OrganizationID)
+}
+
+// The sync and the launches of a push wait for the turn of their inventory, so that a burst of deliveries
+// holds one pooled connection per inventory, and none of them is lost (#1275).
+func TestPushWaitsForItsInventories(t *testing.T) {
+	db := testDB(t)
+	repo := "acme/dispatch-" + uuid.NewString()[:8]
+	f := newTenant(t, db, repo)
+	d := newDispatcher(db)
+	d.InventoryQueue = keyqueue.New("inventory", keyqueue.Options{})
+	hold := func(id uuid.UUID) (release func()) { return holdInventory(t, d.InventoryQueue, id) }
+	waitsFor := func(id uuid.UUID) {
+		t.Helper()
+		waitsForInventory(t, d.InventoryQueue, id)
+	}
+	synced, launched := f.inventory.ID, f.template.InventoryID
+	releaseSync, releaseLaunch := hold(synced), hold(launched)
+	done := make(chan error, 1)
+	go func() {
+		_, err := d.Push(t.Context(), push(repo, commitA, Target{Connection: f.conn}))
+		done <- err
+	}()
+	waitsFor(synced)
+	releaseSync()
+	waitsFor(launched)
+	releaseLaunch()
+	if err := <-done; err != nil {
+		t.Fatalf("pushing: %v", err)
+	}
+	if got, want := f.did(t, db), (did{1, 1, 1, 1}); got != want {
+		t.Errorf("the push did %+v, want %+v", got, want)
+	}
+}
+
+func holdInventory(t *testing.T, q *keyqueue.Queue, id uuid.UUID) (release func()) {
+	t.Helper()
+	taken, free := make(chan struct{}), make(chan struct{})
+	go func() {
+		_ = q.Do(context.WithoutCancel(t.Context()), id.String(), func() { close(taken); <-free })
+	}()
+	<-taken
+	return func() { close(free) }
+}
+
+func waitsForInventory(t *testing.T, q *keyqueue.Queue, id uuid.UUID) {
+	t.Helper()
+	for end := time.Now().Add(10 * time.Second); q.WaitingFor(id.String()) != 1; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("the push does not wait for inventory %s", id)
+		}
+	}
+}
+
+// A sync that could not be requested is recorded in the same turn: the record takes the lock the turn is for.
+func TestPushRecordsAFailedSyncInItsTurn(t *testing.T) {
+	db := testDB(t)
+	repo := "acme/dispatch-" + uuid.NewString()[:8]
+	f := newTenant(t, db, repo)
+	failing := testDB(t)
+	if err := failing.Callback().Create().Before("gorm:create").Register("test:refuse_work_items", func(tx *gorm.DB) {
+		if tx.Statement.Table == "work_items" {
+			_ = tx.AddError(errors.New("no work item for the test"))
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	d := newDispatcher(failing)
+	var recorded []string
+	d.InventoryQueue = keyqueue.New("inventory", keyqueue.Options{Hooks: keyqueue.Hooks{Released: func(string) {
+		var inv models.AnsibleInventory
+		if err := db.Take(&inv, "id = ?", f.inventory.ID).Error; err != nil {
+			t.Error(err)
+		}
+		recorded = append(recorded, inv.LastSyncError)
+	}}})
+	if counted, err := d.RequestInventorySync(t.Context(), &f.inventory, models.VCSChangeSourceWebhook); !counted || err != nil {
+		t.Fatalf("counted = %t, %v; want the failure recorded", counted, err)
+	}
+	if want := []string{coreansible.FirstSyncRetryReason}; !slices.Equal(recorded, want) {
+		t.Errorf("the turns ended with the record at %q, want %q", recorded, want)
+	}
 }

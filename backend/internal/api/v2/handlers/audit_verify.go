@@ -12,6 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/michielvha/stackweaver/backend/internal/api/v2/apierror"
 	"github.com/michielvha/stackweaver/backend/internal/api/v2/jsonapi"
 	"github.com/michielvha/stackweaver/backend/internal/services/platformadmin"
 	"github.com/michielvha/stackweaver/backend/internal/services/rbac"
@@ -78,7 +79,7 @@ func (h *AuditVerifyHandler) VerifyOrganization(c *gin.Context) {
 	}
 	org, err := h.orgRepo.GetByName(c.Param("name"))
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, jsonapi.TitleNotFound, "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 	userID, ok := c.Get("user_id")
@@ -89,7 +90,7 @@ func (h *AuditVerifyHandler) VerifyOrganization(c *gin.Context) {
 	}
 	owner, err := h.rbac.IsOrgOwner(c.Request.Context(), uid, org.ID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusInternalServerError, jsonapi.TitleInternal, "failed to check permissions")
+		apierror.Internal(c, "Could not check permissions", err)
 		return
 	}
 	if !owner {
@@ -148,7 +149,7 @@ func (h *AuditVerifyHandler) verify(c *gin.Context, start time.Time, chain strin
 			jsonapi.WriteError(c, http.StatusServiceUnavailable, "Service Unavailable", verificationTimedOut)
 			return
 		}
-		jsonapi.WriteError(c, http.StatusInternalServerError, jsonapi.TitleInternal, "the verification failed")
+		apierror.Internal(c, "the verification failed", err)
 		return
 	}
 	jsonapi.WriteDocument(c, http.StatusOK, jsonapi.Resource[AuditVerificationAttributes]{

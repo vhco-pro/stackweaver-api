@@ -28,6 +28,7 @@ import (
 	"github.com/michielvha/stackweaver/core/models"
 	"github.com/michielvha/stackweaver/core/repository"
 	"github.com/michielvha/stackweaver/core/settings"
+	"github.com/michielvha/stackweaver/core/tofu"
 	"gorm.io/gorm"
 )
 
@@ -690,6 +691,9 @@ func (h *OrganizationHandlerV2) Create(c *gin.Context) {
 		AnsibleJobRetentionDays: defaultAnsibleJobRetentionDays,
 		DeletionRetentionDays:   models.DefaultDeletionRetentionDays,
 	}
+	if attrs.AnsibleAdHocModules != nil {
+		org.AnsibleAdHocModules = *attrs.AnsibleAdHocModules
+	}
 	applyAnsibleJobRetentionDays(org, attrs.AnsibleJobRetentionDays)
 	if !applyDeletionRetentionDays(c, org, attrs.DeletionRetentionDays) {
 		return
@@ -799,12 +803,12 @@ func (h *OrganizationHandlerV2) Update(c *gin.Context) {
 
 	org, err := h.orgRepo.GetByName(name)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
-	// AUD-151: organization settings are the owners' alone, as in TFE and as in Delete. JWT/browser
-	// identities bypass the org-resolution wall, so this check is what keeps every other user out.
+	// AUD-151: organization settings are the owners' alone, as in TFE and as in Delete. The
+	// org-resolution wall lets every member pass, so this check is what keeps the other members out.
 	user, err := h.authService.GetUserFromContext(c)
 	if err != nil {
 		jsonapi.WriteError(c, http.StatusUnauthorized, "Unauthorized", "Authentication required")
@@ -882,6 +886,10 @@ func (h *OrganizationHandlerV2) Update(c *gin.Context) {
 	case v.Null:
 		org.DefaultTofuVersion = ""
 	case v.Present && v.Value != "":
+		if tofu.ValidateVersion(v.Value) != nil {
+			jsonapi.WriteAttributeError(c, "Invalid Attribute", "default-terraform-version", inheritedVersionDetail("default-terraform-version"))
+			return
+		}
 		org.DefaultTofuVersion = v.Value
 	}
 	applyAnsibleJobRetentionDays(org, attrs.AnsibleJobRetentionDays)
@@ -1004,7 +1012,7 @@ func (h *OrganizationHandlerV2) Delete(c *gin.Context) {
 
 	org, err := h.orgRepo.GetByName(name)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -1276,7 +1284,7 @@ func (h *OrganizationHandlerV2) GetEffectivePermissions(c *gin.Context) {
 
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteErrorNoDetail(c, http.StatusNotFound, "Organization not found")
+		jsonapi.WriteLookupErrorNoDetail(c, err, "Organization not found")
 		return
 	}
 

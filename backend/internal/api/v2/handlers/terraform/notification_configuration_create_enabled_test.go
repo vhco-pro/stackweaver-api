@@ -21,7 +21,10 @@
 package terraform
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -31,6 +34,8 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	tfe "github.com/hashicorp/go-tfe"
+	tfejsonapi "github.com/hashicorp/jsonapi"
 	"github.com/michielvha/stackweaver/backend/internal/services/auth"
 	"github.com/michielvha/stackweaver/backend/internal/services/rbac"
 	"github.com/michielvha/stackweaver/core/crypto"
@@ -234,9 +239,11 @@ func TestNotificationConfigurationCreate_EnabledIsStoredAsSent(t *testing.T) {
 					attrs  map[string]any
 					url    string
 					stored string
+					token  string
 				}{
-					{"omitted URL", map[string]any{"name": "renamed"}, destination, stored.URL},
-					{"empty URL", map[string]any{"url": "", "token": ""}, "", ""},
+					{"omitted URL and token", map[string]any{"name": "renamed"}, destination, stored.URL, stored.Token},
+					{"null token", map[string]any{"token": nil}, destination, stored.URL, stored.Token},
+					{"empty token", map[string]any{"token": ""}, destination, stored.URL, ""},
 				} {
 					code, _, patched := createEnabledRequest(t, f.router, http.MethodPatch, resource, "notification-configurations", patch.attrs)
 					if code != http.StatusOK || patched["url"] != patch.url {
@@ -249,8 +256,8 @@ func TestNotificationConfigurationCreate_EnabledIsStoredAsSent(t *testing.T) {
 					if updated.URL != patch.stored {
 						t.Errorf("updating with %s did not store the expected destination", patch.name)
 					}
-					if updated.Token != stored.Token {
-						t.Errorf("updating with %s changed the signing token", patch.name)
+					if updated.Token != patch.token {
+						t.Errorf("updating with %s did not store the expected signing token", patch.name)
 					}
 				}
 			})
@@ -364,5 +371,161 @@ func TestNotificationConfigurationRefusesAnUnusableURL(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestEnabledRunEmailRequiresRecipients(t *testing.T) {
+	f := newNotificationConfigFixture(t)
+	const resource = "notification-configurations"
+	for _, route := range f.routes[:2] {
+		t.Run(route.scope, func(t *testing.T) {
+			attrs := map[string]any{
+				"name": "Errors", "destination-type": "email", "enabled": true,
+				"triggers": []string{"run:errored"}, "email-addresses": []string{},
+			}
+			code, id, _ := createEnabledRequest(t, f.router, http.MethodPost, route.path, resource, attrs)
+			if id != "" {
+				*f.configIDs = append(*f.configIDs, id)
+			}
+			if code != http.StatusUnprocessableEntity {
+				t.Errorf("create enabled without recipients = %d, want 422", code)
+			}
+
+			attrs["name"] = "Draft"
+			attrs["enabled"] = false
+			delete(attrs, "email-addresses")
+			code, id, _ = createEnabledRequest(t, f.router, http.MethodPost, route.path, resource, attrs)
+			if code != http.StatusCreated {
+				t.Fatalf("create disabled without recipients = %d, want 201", code)
+			}
+			*f.configIDs = append(*f.configIDs, id)
+			path := "/api/v2/notification-configurations/" + id
+			code, _, _ = createEnabledRequest(t, f.router, http.MethodPatch, path, resource,
+				map[string]any{"enabled": true})
+			if code != http.StatusUnprocessableEntity {
+				t.Errorf("enable without recipients = %d, want 422", code)
+			}
+			code, _, _ = createEnabledRequest(t, f.router, http.MethodPatch, path, resource,
+				map[string]any{"enabled": true, "email-addresses": []string{"operator@example.test"}})
+			if code != http.StatusOK {
+				t.Fatalf("enable with a recipient = %d, want 200", code)
+			}
+			code, _, _ = createEnabledRequest(t, f.router, http.MethodPatch, path, resource,
+				map[string]any{"email-addresses": []string{}})
+			if code != http.StatusUnprocessableEntity {
+				t.Errorf("clear all recipients while enabled = %d, want 422", code)
+			}
+		})
+	}
+}
+
+func TestEnabledWorkspaceEmailNamesAddressFieldWhenOnlyUsersAreSent(t *testing.T) {
+	f := newNotificationConfigFixture(t)
+	destination := tfe.NotificationDestinationTypeEmail
+	enabled := true
+	name := "Notify users"
+	var body bytes.Buffer
+	if err := tfejsonapi.MarshalPayloadWithoutIncluded(&body, &tfe.NotificationConfigurationCreateOptions{
+		DestinationType: &destination,
+		Enabled:         &enabled,
+		Name:            &name,
+		Triggers:        []tfe.NotificationTriggerType{"run:errored"},
+		EmailUsers:      []*tfe.User{{ID: "user-fixture"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, f.routes[0].path, &body)
+	req.Header.Set("Content-Type", "application/vnd.api+json")
+	rec := httptest.NewRecorder()
+	f.router.ServeHTTP(rec, req)
+
+	var response struct {
+		Data struct {
+			ID string `json:"id"`
+		} `json:"data"`
+		Errors []struct {
+			Detail string `json:"detail"`
+		} `json:"errors"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Data.ID != "" {
+		*f.configIDs = append(*f.configIDs, response.Data.ID)
+	}
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("create with only email users = %d, want 422: %s", rec.Code, rec.Body.String())
+	}
+	if len(response.Errors) != 1 || !strings.Contains(response.Errors[0].Detail, "email-addresses") {
+		t.Errorf("error should name email-addresses: %s", rec.Body.String())
+	}
+}
+
+// A configuration that could never deliver, or would not fire, is refused when it is saved.
+func TestNotificationConfiguration_RefusesWhatCannotDeliver(t *testing.T) {
+	f := newNotificationConfigFixture(t)
+	path := f.routes[0].path
+	valid := func(changes map[string]any) map[string]any {
+		attrs := map[string]any{
+			"name": "nc-" + uuid.NewString()[:8], "destination-type": "generic", "url": "https://example.com/hook",
+			"enabled": true, "triggers": []string{"run:errored"},
+		}
+		maps.Copy(attrs, changes)
+		return attrs
+	}
+	send := func(method, path string, attrs map[string]any) (int, string) {
+		code, id, _ := createEnabledRequest(t, f.router, method, path, "notification-configurations", attrs)
+		if code == http.StatusCreated {
+			*f.configIDs = append(*f.configIDs, id)
+		}
+		return code, id
+	}
+	code, id := send(http.MethodPost, path, valid(map[string]any{
+		"triggers": []string{"run:completed", "assessment:drifted", "workspace:auto_destroy_reminder"},
+	}))
+	require.Equal(t, http.StatusCreated, code)
+	code, mail := send(http.MethodPost, path, valid(map[string]any{"destination-type": "email", "url": "", "enabled": false}))
+	require.Equal(t, http.StatusCreated, code, "a disabled email configuration may wait for its recipients")
+
+	for name, changes := range map[string]map[string]any{
+		"blank name":          {"name": "  "},
+		"unknown destination": {"destination-type": "pager"},
+		"unknown trigger":     {"triggers": []string{"run:error"}},
+		"no url":              {"url": ""},
+		"no recipients":       {"destination-type": "email", "url": "", "email-addresses": []string{}},
+	} {
+		if code, _ := send(http.MethodPost, path, valid(changes)); code != http.StatusUnprocessableEntity {
+			t.Errorf("creating with %s = %d, want 422", name, code)
+		}
+	}
+	for name, edit := range map[string]struct {
+		id    string
+		attrs map[string]any
+	}{
+		"blank name":                 {id, map[string]any{"name": ""}},
+		"unknown destination":        {id, map[string]any{"destination-type": "pager"}},
+		"unknown trigger":            {id, map[string]any{"triggers": []string{"run:error"}}},
+		"enabling without recipient": {mail, map[string]any{"enabled": true}},
+		"cleared url":                {id, map[string]any{"url": ""}},
+		"webhook without url":        {mail, map[string]any{"destination-type": "slack"}},
+	} {
+		var before, after models.NotificationConfiguration
+		require.NoError(t, f.db.Take(&before, "id = ?", edit.id).Error)
+		if code, _ := send(http.MethodPatch, "/api/v2/notification-configurations/"+edit.id, edit.attrs); code != http.StatusUnprocessableEntity {
+			t.Errorf("updating with %s = %d, want 422", name, code)
+		}
+		require.NoError(t, f.db.Take(&after, "id = ?", edit.id).Error)
+		require.Equal(t, before, after, "updating with %s", name)
+	}
+	for name, edit := range map[string]struct {
+		id    string
+		attrs map[string]any
+	}{
+		"another webhook type": {id, map[string]any{"destination-type": "slack"}},
+		"webhook with url":     {mail, map[string]any{"destination-type": "generic", "url": "https://example.com/hook"}},
+	} {
+		if code, _ := send(http.MethodPatch, "/api/v2/notification-configurations/"+edit.id, edit.attrs); code != http.StatusOK {
+			t.Errorf("updating with %s = %d, want 200", name, code)
+		}
 	}
 }

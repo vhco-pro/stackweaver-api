@@ -47,6 +47,25 @@ func TestRunnersList_RunnerTypeFilter(t *testing.T) {
 	r := platformAdminRouter()
 	r.GET("/api/v2/organizations/:name/runners", h.List)
 
+	t.Run("MalformedAgentPoolID", func(t *testing.T) {
+		path := "/api/v2/organizations/" + f.orgA.Name + "/runners?filter[agent_pool_id]=apool-x"
+		rec := platformAdminCall(t, r, http.MethodGet, path, browserAs(f.owner), "")
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("malformed pool filter = %d, want 400", rec.Code)
+		}
+		var doc struct {
+			Errors []struct {
+				Detail string `json:"detail"`
+			} `json:"errors"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		if len(doc.Errors) != 1 || doc.Errors[0].Detail != "filter[agent_pool_id] must be a UUID" {
+			t.Errorf("malformed pool filter response = %s", rec.Body.String())
+		}
+	})
+
 	for _, tc := range []struct {
 		filter string
 		want   []string

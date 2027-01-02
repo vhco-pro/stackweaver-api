@@ -20,6 +20,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -75,8 +76,17 @@ func (p contractProvider) ListFiles(context.Context, *models.VCSConnection, stri
 }
 
 func (p contractProvider) GetFileContent(_ context.Context, _ *models.VCSConnection, _, _, path, _ string) (string, error) {
+	if path == "refused.yml" {
+		return "", fmt.Errorf("getting file content: %w", providerRefusal{})
+	}
 	return "contents of " + path, nil
 }
+
+// providerRefusal is a refusal that a retry gets again, in the words of the provider's client.
+type providerRefusal struct{}
+
+func (providerRefusal) Error() string        { return "sign in to the provider once, then retry" }
+func (providerRefusal) Is(target error) bool { return target == vcs.ErrRepositoryUnreadable }
 
 type contractProviders struct{ provider vcs.ProviderService }
 
@@ -341,6 +351,10 @@ func TestPlatformRequestContract(t *testing.T) {
 		if err := json.Unmarshal(content.Data, &file); err != nil || file.Type != "vcs-files" || file.ID != "site.yml" ||
 			file.Attributes["content"] != "contents of site.yml" || file.Attributes["ref"] != "main" {
 			t.Errorf("file content: %s", content.Data)
+		}
+		refused := f.accepted(t, http.MethodGet, base+"/repositories/acme/infra/contents/refused.yml?ref=main", "", http.StatusForbidden)
+		if len(refused.Errors) != 1 || !strings.Contains(refused.Errors[0].Detail, "sign in to the provider once") {
+			t.Errorf("a refused file answers %v, want the provider's guidance", refused.Errors)
 		}
 		for _, listing := range []string{"yaml-files", "inventory-files"} {
 			doc := f.accepted(t, http.MethodGet, base+"/repositories/acme/infra/"+listing, "", http.StatusOK)

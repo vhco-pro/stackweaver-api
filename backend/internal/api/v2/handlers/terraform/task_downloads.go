@@ -13,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/michielvha/stackweaver/backend/internal/api/v2/apierror"
 	"github.com/michielvha/stackweaver/backend/internal/api/v2/download"
+	"github.com/michielvha/stackweaver/backend/internal/api/v2/jsonapi"
 	"github.com/michielvha/stackweaver/backend/internal/services/rbac"
 	"github.com/michielvha/stackweaver/core/crypto"
 	"github.com/michielvha/stackweaver/core/models"
@@ -250,7 +251,11 @@ func (h *RunHandlerV2) serveExactPrivatePlan(c *gin.Context, run *models.Run) {
 
 func (h *RunHandlerV2) authorizeFullPlanRead(c *gin.Context, run *models.Run) bool {
 	if status := h.fullPlanPermission(c, run); status != http.StatusOK {
-		taskError(c, status, http.StatusText(status), "Full-state access to this workspace is required")
+		detail := "Full-state access to this workspace is required"
+		if status == http.StatusServiceUnavailable {
+			detail = jsonapi.LookupUnavailableDetail
+		}
+		taskError(c, status, http.StatusText(status), detail)
 		return false
 	}
 	return true
@@ -267,7 +272,7 @@ func (h *RunHandlerV2) fullPlanPermission(c *gin.Context, run *models.Run) int {
 	}
 	workspace, err := h.workspaceRepo.GetByID(run.WorkspaceID)
 	if err != nil {
-		return http.StatusNotFound
+		return jsonapi.LookupErrorStatus(c, err)
 	}
 	ok, err := h.rbacService.CheckWorkspacePermission(c.Request.Context(), user.ID, workspace.ID, rbac.PermissionFullStateRead, workspace.ProjectID)
 	if err != nil || !ok {
@@ -282,11 +287,7 @@ func (h *ConfigurationVersionHandlerV2) DownloadConfigurationVersion(c *gin.Cont
 	cvID := c.Param("id")
 	cv, err := h.configVersionRepo.GetByID(cvID)
 	if err != nil {
-		if taskTokenAuthorized(c) {
-			taskDownloadError(c, http.StatusNotFound, "Configuration version not found", err)
-		} else {
-			taskError(c, http.StatusNotFound, "Not Found", "Configuration version not found")
-		}
+		jsonapi.WriteLookupError(c, err, "Configuration version not found")
 		return
 	}
 
@@ -300,7 +301,7 @@ func (h *ConfigurationVersionHandlerV2) DownloadConfigurationVersion(c *gin.Cont
 		}
 		ws, werr := h.workspaceRepo.GetByID(cv.WorkspaceID)
 		if werr != nil {
-			taskError(c, http.StatusNotFound, "Not Found", "Configuration version not found")
+			jsonapi.WriteLookupError(c, werr, "Configuration version not found")
 			return
 		}
 		allowed, perr := h.rbacService.CheckWorkspacePermission(c.Request.Context(), user.ID, ws.ID, rbac.PermissionWorkspaceRead, ws.ProjectID)
@@ -319,7 +320,7 @@ func (h *ConfigurationVersionHandlerV2) DownloadConfigurationVersion(c *gin.Cont
 	storageKey := cv.TarballKey()
 	stream, err := h.storageClient.GetStream(c.Request.Context(), storageKey)
 	if err != nil {
-		taskError(c, http.StatusNotFound, "Not Found", "Configuration archive not found (was it uploaded?)")
+		jsonapi.WriteLookupError(c, err, "Configuration archive not found (was it uploaded?)")
 		return
 	}
 	defer func() { _ = stream.Close() }()

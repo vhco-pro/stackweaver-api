@@ -129,7 +129,7 @@ func (h *PullSecretHandler) pool(c *gin.Context) (*models.AgentPool, bool) {
 	// A hosted pool's launchers are the platform's: its jobs pull with per-job credentials.
 	pool, err := h.poolRepo.GetCustomerByID(id, false)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Agent pool not found")
+		jsonapi.WriteLookupError(c, err, "Agent pool not found")
 		return nil, false
 	}
 	return pool, true

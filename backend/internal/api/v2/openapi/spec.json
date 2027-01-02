@@ -3572,7 +3572,7 @@
                         "properties": {
                           "error": {
                             "type": "string",
-                            "description": "Why, as one of these reasons: the sync failed; the sync was canceled; the sync did not finish within 30 minutes; the sync could not be requested; it has never synced. The sync's own error is in the inventory's sync history."
+                            "description": "Why, as one of these reasons: the sync failed; the sync was canceled; the sync did not finish within 30 minutes; the sync could not be requested; it has never synced; its last sync ended without a result; its enabled variable or value changed after its last sync. The sync's own error is in the inventory's sync history."
                           },
                           "failed-at": {
                             "type": "string",
@@ -3997,7 +3997,7 @@
                       "properties": {
                         "error": {
                           "type": "string",
-                          "description": "Why, as one of these reasons: the sync failed; the sync was canceled; the sync did not finish within 30 minutes; the sync could not be requested; it has never synced. The sync's own error is in the inventory's sync history."
+                          "description": "Why, as one of these reasons: the sync failed; the sync was canceled; the sync did not finish within 30 minutes; the sync could not be requested; it has never synced; its last sync ended without a result; its enabled variable or value changed after its last sync. The sync's own error is in the inventory's sync history."
                         },
                         "failed-at": {
                           "type": "string",
@@ -10342,7 +10342,69 @@
             "type": "array",
             "items": {
               "type": "object",
-              "additionalProperties": true
+              "properties": {
+                "attributes": {
+                  "type": "object",
+                  "properties": {
+                    "action": {
+                      "type": "string"
+                    },
+                    "actor_email": {
+                      "type": "string",
+                      "description": "The email address of the person who acted. Omitted when the caller may not see it."
+                    },
+                    "actor_former_member": {
+                      "type": "boolean",
+                      "description": "True when the person who acted is not in the organization any more. Only for a caller who may see its members."
+                    },
+                    "actor_name": {
+                      "type": "string",
+                      "description": "The name of the person who acted or, for an organization owner, of the organization, project or team key. Omitted when the caller may not see it or none is set."
+                    },
+                    "actor_type": {
+                      "type": "string",
+                      "description": "The recorded kind of actor. Omitted when unavailable."
+                    },
+                    "created_at": {
+                      "type": "string"
+                    },
+                    "details": {
+                      "type": "object",
+                      "additionalProperties": true
+                    },
+                    "organization_id": {
+                      "type": "string"
+                    },
+                    "pre-chain": {
+                      "type": "boolean"
+                    },
+                    "project_id": {
+                      "type": "string"
+                    },
+                    "resource_id": {
+                      "type": "string"
+                    },
+                    "resource_type": {
+                      "type": "string"
+                    },
+                    "user_id": {
+                      "type": "string"
+                    },
+                    "workspace_id": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "id": {
+                  "type": "string"
+                },
+                "links": {},
+                "meta": {},
+                "relationships": {},
+                "type": {
+                  "type": "string"
+                }
+              }
             }
           },
           "meta": {
@@ -10386,7 +10448,69 @@
             "type": "array",
             "items": {
               "type": "object",
-              "additionalProperties": true
+              "properties": {
+                "attributes": {
+                  "type": "object",
+                  "properties": {
+                    "action": {
+                      "type": "string"
+                    },
+                    "actor_email": {
+                      "type": "string",
+                      "description": "The email address of the person who acted. Omitted when the caller may not see it."
+                    },
+                    "actor_former_member": {
+                      "type": "boolean",
+                      "description": "True when the person who acted is not in the organization any more. Only for a caller who may see its members."
+                    },
+                    "actor_name": {
+                      "type": "string",
+                      "description": "The name of the person who acted or, for an organization owner, of the organization, project or team key. Omitted when the caller may not see it or none is set."
+                    },
+                    "actor_type": {
+                      "type": "string",
+                      "description": "The recorded kind of actor. Omitted when unavailable."
+                    },
+                    "created_at": {
+                      "type": "string"
+                    },
+                    "details": {
+                      "type": "object",
+                      "additionalProperties": true
+                    },
+                    "organization_id": {
+                      "type": "string"
+                    },
+                    "pre-chain": {
+                      "type": "boolean"
+                    },
+                    "project_id": {
+                      "type": "string"
+                    },
+                    "resource_id": {
+                      "type": "string"
+                    },
+                    "resource_type": {
+                      "type": "string"
+                    },
+                    "user_id": {
+                      "type": "string"
+                    },
+                    "workspace_id": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "id": {
+                  "type": "string"
+                },
+                "links": {},
+                "meta": {},
+                "relationships": {},
+                "type": {
+                  "type": "string"
+                }
+              }
             }
           },
           "meta": {
@@ -11034,6 +11158,9 @@
                     "type": "string",
                     "format": "date-time"
                   },
+                  "from-tag": {
+                    "type": "boolean"
+                  },
                   "head-commit": {
                     "type": "string"
                   },
@@ -11261,6 +11388,9 @@
                   },
                   "created-at": {
                     "type": "string"
+                  },
+                  "from-tag": {
+                    "type": "boolean"
                   },
                   "lfs-pointer-count": {
                     "type": "integer",
@@ -20139,6 +20269,12 @@
                     "type": "string",
                     "nullable": true
                   },
+                  "expected-variables": {
+                    "type": "object",
+                    "description": "The variables the edit started from, as a read returned them. When the inventory has other variables by now, the request answers 409 and saves nothing, because variables replaces them all. Absent or null compares nothing.",
+                    "nullable": true,
+                    "additionalProperties": true
+                  },
                   "identity-binding-id": {
                     "type": "string",
                     "nullable": true
@@ -21934,6 +22070,7 @@
                   },
                   "token": {
                     "type": "string",
+                    "description": "Write-only. On PATCH, omit it to keep the stored token and send an empty string to remove it.",
                     "nullable": true
                   },
                   "triggers": {
@@ -22437,6 +22574,12 @@
               "attributes": {
                 "type": "object",
                 "properties": {
+                  "auto_publish_tags": {
+                    "type": "boolean"
+                  },
+                  "description": {
+                    "type": "string"
+                  },
                   "vcs-repository-id": {
                     "type": "string"
                   },
@@ -22637,6 +22780,28 @@
         }
       },
       "patch-api-v2-organizations-name-teams-teamName-error-409": {
+        "type": "object",
+        "properties": {
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "detail": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch-api-v2-organizations-name-teams-teamName-error-422": {
         "type": "object",
         "properties": {
           "errors": {
@@ -23857,6 +24022,28 @@
         }
       },
       "patch-api-v2-projects-id-relationships-team-access-access_id-error-404": {
+        "type": "object",
+        "properties": {
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "detail": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch-api-v2-projects-id-relationships-team-access-access_id-error-422": {
         "type": "object",
         "properties": {
           "errors": {
@@ -25177,6 +25364,28 @@
           }
         }
       },
+      "patch-api-v2-team-projects-id-error-422": {
+        "type": "object",
+        "properties": {
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "detail": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
       "patch-api-v2-team-projects-id-request": {
         "type": "object",
         "properties": {
@@ -25311,6 +25520,28 @@
           }
         }
       },
+      "patch-api-v2-team-workspaces-id-error-422": {
+        "type": "object",
+        "properties": {
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "detail": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
       "patch-api-v2-team-workspaces-id-request": {
         "type": "object",
         "properties": {
@@ -25412,6 +25643,28 @@
         }
       },
       "patch-api-v2-teams-id-error-409": {
+        "type": "object",
+        "properties": {
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "detail": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch-api-v2-teams-id-error-422": {
         "type": "object",
         "properties": {
           "errors": {
@@ -26491,6 +26744,28 @@
         }
       },
       "patch-api-v2-workspaces-id-relationships-team-access-access_id-error-404": {
+        "type": "object",
+        "properties": {
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "detail": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch-api-v2-workspaces-id-relationships-team-access-access_id-error-422": {
         "type": "object",
         "properties": {
           "errors": {
@@ -35565,6 +35840,28 @@
           }
         }
       },
+      "post-api-v2-organizations-name-teams-error-422": {
+        "type": "object",
+        "properties": {
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "detail": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
       "post-api-v2-organizations-name-teams-request": {
         "type": "object",
         "properties": {
@@ -37249,6 +37546,7 @@
                   },
                   "token": {
                     "type": "string",
+                    "description": "Write-only. On PATCH, omit it to keep the stored token and send an empty string to remove it.",
                     "nullable": true
                   },
                   "triggers": {
@@ -37342,6 +37640,28 @@
         }
       },
       "post-api-v2-projects-id-relationships-team-access-error-409": {
+        "type": "object",
+        "properties": {
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "detail": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post-api-v2-projects-id-relationships-team-access-error-422": {
         "type": "object",
         "properties": {
           "errors": {
@@ -38122,6 +38442,9 @@
                 "type": "object",
                 "nullable": true,
                 "properties": {
+                  "from_tag": {
+                    "type": "boolean"
+                  },
                   "lfs_pointer_count": {
                     "type": "integer"
                   },
@@ -39924,6 +40247,28 @@
           }
         }
       },
+      "post-api-v2-team-projects-error-422": {
+        "type": "object",
+        "properties": {
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "detail": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
       "post-api-v2-team-projects-request": {
         "type": "object",
         "properties": {
@@ -40313,6 +40658,7 @@
                   },
                   "token": {
                     "type": "string",
+                    "description": "Write-only. On PATCH, omit it to keep the stored token and send an empty string to remove it.",
                     "nullable": true
                   },
                   "triggers": {
@@ -41526,6 +41872,7 @@
                   },
                   "token": {
                     "type": "string",
+                    "description": "Write-only. On PATCH, omit it to keep the stored token and send an empty string to remove it.",
                     "nullable": true
                   },
                   "triggers": {
@@ -49539,28 +49886,23 @@
                   "access": {
                     "type": "string"
                   },
-                  "permissions": {
-                    "type": "object",
-                    "properties": {
-                      "run-tasks": {
-                        "type": "boolean"
-                      },
-                      "runs": {
-                        "type": "string"
-                      },
-                      "sentinel-mocks": {
-                        "type": "string"
-                      },
-                      "state-versions": {
-                        "type": "string"
-                      },
-                      "variables": {
-                        "type": "string"
-                      },
-                      "workspace-locking": {
-                        "type": "boolean"
-                      }
-                    }
+                  "run-tasks": {
+                    "type": "boolean"
+                  },
+                  "runs": {
+                    "type": "string"
+                  },
+                  "sentinel-mocks": {
+                    "type": "string"
+                  },
+                  "state-versions": {
+                    "type": "string"
+                  },
+                  "variables": {
+                    "type": "string"
+                  },
+                  "workspace-locking": {
+                    "type": "boolean"
                   }
                 }
               },
@@ -54743,6 +55085,7 @@
     },
     "/api/v2/activities": {
       "get": {
+        "description": "Non-empty organization_id and user_id filters must be UUIDs. An invalid UUID returns 400 and identifies the filter.",
         "operationId": "get-api-v2-activities",
         "parameters": [
           {
@@ -54835,6 +55178,7 @@
     },
     "/api/v2/activities/recent": {
       "get": {
+        "description": "A non-empty organization_id filter must be a UUID. An invalid UUID returns 400 and identifies the filter.",
         "operationId": "get-api-v2-activities-recent",
         "parameters": [
           {
@@ -72430,6 +72774,8 @@
               "example": {
                 "data": {
                   "attributes": {
+                    "auto_publish_tags": true,
+                    "description": "Relinked by the golden write harness",
                     "vcs_connection_id": "\u003cuuid\u003e",
                     "vcs_repository": "infra/modules"
                   },
@@ -72921,6 +73267,7 @@
             }
           },
           {
+            "description": "Keeps launchers in the named agent pool. A non-empty value must be a UUID. An invalid UUID returns 400.",
             "in": "query",
             "name": "filter[agent_pool_id]",
             "required": false,
@@ -73717,6 +74064,30 @@
               }
             },
             "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "missing-workspace-permission": {
+                    "summary": "Managing all projects requires managing all workspaces.",
+                    "value": {
+                      "errors": [
+                        {
+                          "detail": "manage-projects requires manage-workspaces",
+                          "status": "422",
+                          "title": "Unprocessable Entity"
+                        }
+                      ]
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/post-api-v2-organizations-name-teams-error-422"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
           }
         },
         "security": [
@@ -73920,6 +74291,30 @@
               }
             },
             "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "missing-workspace-permission": {
+                    "summary": "Managing all projects requires managing all workspaces.",
+                    "value": {
+                      "errors": [
+                        {
+                          "detail": "manage-projects requires manage-workspaces",
+                          "status": "422",
+                          "title": "Unprocessable Entity"
+                        }
+                      ]
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/patch-api-v2-organizations-name-teams-teamName-error-422"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
           }
         },
         "security": [
@@ -77546,7 +77941,7 @@
               }
             }
           },
-          "description": "Described from the type the server decodes this body into: every member it accepts is listed, and a member is marked required where that type requires it. A rule the server enforces in code is not shown. The example is a request the server accepted, with identifiers, timestamps and secrets replaced by placeholders."
+          "description": "Described from the type the server decodes this body into: every member it accepts is listed, and a member is marked required where that type requires it. A rule the server enforces in code is shown only where the member's description states it. The example is a request the server accepted, with identifiers, timestamps and secrets replaced by placeholders."
         },
         "responses": {
           "201": {
@@ -77889,6 +78284,30 @@
               }
             },
             "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "invalid-permission": {
+                    "summary": "A permission value is outside its allowed choices.",
+                    "value": {
+                      "errors": [
+                        {
+                          "detail": "workspace-access.runs must be one of: read, plan, apply",
+                          "status": "422",
+                          "title": "Unprocessable Entity"
+                        }
+                      ]
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/post-api-v2-projects-id-relationships-team-access-error-422"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
           }
         },
         "security": [
@@ -78077,6 +78496,30 @@
               }
             },
             "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "invalid-permission": {
+                    "summary": "A permission value is outside its allowed choices.",
+                    "value": {
+                      "errors": [
+                        {
+                          "detail": "workspace-access.runs must be one of: read, plan, apply",
+                          "status": "422",
+                          "title": "Unprocessable Entity"
+                        }
+                      ]
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/patch-api-v2-projects-id-relationships-team-access-access_id-error-422"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
           }
         },
         "security": [
@@ -83438,6 +83881,30 @@
               }
             },
             "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "invalid-permission": {
+                    "summary": "A permission value is outside its allowed choices.",
+                    "value": {
+                      "errors": [
+                        {
+                          "detail": "workspace-access.runs must be one of: read, plan, apply",
+                          "status": "422",
+                          "title": "Unprocessable Entity"
+                        }
+                      ]
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/post-api-v2-team-projects-error-422"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
           }
         },
         "security": [
@@ -83611,6 +84078,30 @@
               }
             },
             "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "invalid-permission": {
+                    "summary": "A permission value is outside its allowed choices.",
+                    "value": {
+                      "errors": [
+                        {
+                          "detail": "workspace-access.runs must be one of: read, plan, apply",
+                          "status": "422",
+                          "title": "Unprocessable Entity"
+                        }
+                      ]
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/patch-api-v2-team-projects-id-error-422"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
           }
         },
         "security": [
@@ -83730,6 +84221,18 @@
                       "errors": [
                         {
                           "detail": "Team has already been assigned to this workspace",
+                          "status": "422",
+                          "title": "Unprocessable Entity"
+                        }
+                      ]
+                    }
+                  },
+                  "invalid-permission": {
+                    "summary": "A permission value is outside its allowed choices.",
+                    "value": {
+                      "errors": [
+                        {
+                          "detail": "runs must be one of: read, plan, apply",
                           "status": "422",
                           "title": "Unprocessable Entity"
                         }
@@ -83916,6 +84419,30 @@
               }
             },
             "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "invalid-permission": {
+                    "summary": "A permission value is outside its allowed choices.",
+                    "value": {
+                      "errors": [
+                        {
+                          "detail": "runs must be one of: read, plan, apply",
+                          "status": "422",
+                          "title": "Unprocessable Entity"
+                        }
+                      ]
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/patch-api-v2-team-workspaces-id-error-422"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
           }
         },
         "security": [
@@ -84126,6 +84653,30 @@
               }
             },
             "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "missing-workspace-permission": {
+                    "summary": "Managing all projects requires managing all workspaces.",
+                    "value": {
+                      "errors": [
+                        {
+                          "detail": "manage-projects requires manage-workspaces",
+                          "status": "422",
+                          "title": "Unprocessable Entity"
+                        }
+                      ]
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/patch-api-v2-teams-id-error-422"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
           }
         },
         "security": [
@@ -84358,7 +84909,7 @@
               }
             }
           },
-          "description": "Described from the type the server decodes this body into: every member it accepts is listed, and a member is marked required where that type requires it. A rule the server enforces in code is not shown. The example is a request the server accepted, with identifiers, timestamps and secrets replaced by placeholders."
+          "description": "Described from the type the server decodes this body into: every member it accepts is listed, and a member is marked required where that type requires it. A rule the server enforces in code is shown only where the member's description states it. The example is a request the server accepted, with identifiers, timestamps and secrets replaced by placeholders."
         },
         "responses": {
           "201": {
@@ -88592,7 +89143,7 @@
               }
             }
           },
-          "description": "Described from the type the server decodes this body into: every member it accepts is listed, and a member is marked required where that type requires it. A rule the server enforces in code is not shown. The example is a request the server accepted, with identifiers, timestamps and secrets replaced by placeholders."
+          "description": "Described from the type the server decodes this body into: every member it accepts is listed, and a member is marked required where that type requires it. A rule the server enforces in code is shown only where the member's description states it. The example is a request the server accepted, with identifiers, timestamps and secrets replaced by placeholders."
         },
         "responses": {
           "201": {
@@ -89288,6 +89839,18 @@
                         }
                       ]
                     }
+                  },
+                  "invalid-permission": {
+                    "summary": "A permission value is outside its allowed choices.",
+                    "value": {
+                      "errors": [
+                        {
+                          "detail": "runs must be one of: read, plan, apply",
+                          "status": "422",
+                          "title": "Unprocessable Entity"
+                        }
+                      ]
+                    }
                   }
                 },
                 "schema": {
@@ -89484,6 +90047,30 @@
               }
             },
             "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "invalid-permission": {
+                    "summary": "A permission value is outside its allowed choices.",
+                    "value": {
+                      "errors": [
+                        {
+                          "detail": "runs must be one of: read, plan, apply",
+                          "status": "422",
+                          "title": "Unprocessable Entity"
+                        }
+                      ]
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/patch-api-v2-workspaces-id-relationships-team-access-access_id-error-422"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
           }
         },
         "security": [

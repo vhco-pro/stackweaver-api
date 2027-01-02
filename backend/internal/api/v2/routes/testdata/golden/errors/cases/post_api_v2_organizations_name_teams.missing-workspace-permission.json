@@ -1,0 +1,16 @@
+{
+  "method": "POST",
+  "path": "/api/v2/organizations/:name/teams",
+  "case": "missing-workspace-permission",
+  "summary": "Managing all projects requires managing all workspaces.",
+  "status": 422,
+  "body": {
+    "errors": [
+      {
+        "detail": "manage-projects requires manage-workspaces",
+        "status": "422",
+        "title": "Unprocessable Entity"
+      }
+    ]
+  }
+}

@@ -101,6 +101,8 @@ type VCSAppInstallationHandlerV2 struct {
 	captures *keyqueue.Queue
 	// held limits the deliveries that wait for captures by the memory they take (SetCaptureQueue).
 	held *keyqueue.Budget
+	// inventories queues the syncs and launches that deliveries start by inventory (SetInventoryQueue).
+	inventories *keyqueue.Queue
 }
 
 // SetCaptureQueue makes the captures of one workspace wait for each other in q, and refuses the
@@ -108,6 +110,10 @@ type VCSAppInstallationHandlerV2 struct {
 func (h *VCSAppInstallationHandlerV2) SetCaptureQueue(q *keyqueue.Queue, held *keyqueue.Budget) {
 	h.captures, h.held = q, held
 }
+
+// SetInventoryQueue makes the syncs and launches on one inventory wait for each other in q, and for the
+// requests of the Ansible handlers, which share it.
+func (h *VCSAppInstallationHandlerV2) SetInventoryQueue(q *keyqueue.Queue) { h.inventories = q }
 
 // SetPolling shares what deliveries and the orchestrator's polls have handled, so that neither
 // repeats the other. Without it every delivery is dispatched on its own.
@@ -125,17 +131,18 @@ func (h *VCSAppInstallationHandlerV2) SetTemplateLauncher(templateRepo *reposito
 // dispatcher acts on the changes webhooks deliver, with the handler's repositories and services.
 func (h *VCSAppInstallationHandlerV2) dispatcher() *vcsdispatch.Dispatcher {
 	return &vcsdispatch.Dispatcher{
-		Connections: h.vcsConnectionRepo,
-		Workspaces:  h.workspaceRepo,
-		Runs:        h.runRepo,
-		Inventories: h.inventoryRepo,
-		Playbooks:   h.playbookRepo,
-		Events:      h.webhookEventRepo,
-		WorkItems:   h.workItems,
-		Captures:    h.captures,
-		Polls:       h.vcsPollRepo,
-		Templates:   h.templateRepo,
-		Jobs:        h.webhookJobService,
+		Connections:    h.vcsConnectionRepo,
+		Workspaces:     h.workspaceRepo,
+		Runs:           h.runRepo,
+		Inventories:    h.inventoryRepo,
+		Playbooks:      h.playbookRepo,
+		Events:         h.webhookEventRepo,
+		WorkItems:      h.workItems,
+		Captures:       h.captures,
+		InventoryQueue: h.inventories,
+		Polls:          h.vcsPollRepo,
+		Templates:      h.templateRepo,
+		Jobs:           h.webhookJobService,
 
 		GitHubStatus:      h.statusService,
 		AzureDevOpsStatus: h.adoStatusService,
@@ -250,7 +257,7 @@ func (h *VCSAppInstallationHandlerV2) CompleteAzureDevOpsInstallation(c *gin.Con
 
 	org, err := h.orgRepo.GetByName(started.orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 	// The organization is in the state and not in the URL, so the org wall leaves holding a

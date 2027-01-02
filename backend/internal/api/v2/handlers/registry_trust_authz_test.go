@@ -142,8 +142,8 @@ func TestRegistryTrustAuthz_MutationsDenied(t *testing.T) {
 		name, method, path, body string
 		outsider                 int
 	}{
-		{"CreateGPGKey", http.MethodPost, "/api/registry/private/v2/gpg-keys", gpgBody, http.StatusForbidden},
-		{"DeleteGPGKey", http.MethodDelete, delKey, "", http.StatusForbidden},
+		{"CreateGPGKey", http.MethodPost, "/api/registry/private/v2/gpg-keys", gpgBody, http.StatusNotFound},
+		{"DeleteGPGKey", http.MethodDelete, delKey, "", http.StatusNotFound},
 		{"CreateProvider", http.MethodPost, "/api/v2/organizations/" + f.orgAName + "/registry-providers", provBody, http.StatusNotFound},
 		{"PublishProvider", http.MethodPost, pubPath, "", http.StatusForbidden},
 	}

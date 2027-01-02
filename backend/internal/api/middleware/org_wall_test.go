@@ -22,6 +22,8 @@ type fakeResolver struct {
 	err       error
 	member    bool
 	memberErr error
+	// How often the membership of a session was looked up.
+	callerLookups int
 	// tfe_organization user_tokens_enabled policy knobs.
 	userTokensOff bool
 	orgOwner      bool
@@ -100,6 +102,11 @@ func (f *fakeResolver) ByAnsibleWorkflowJobID(string) (uuid.UUID, error) { retur
 func (f *fakeResolver) ByAnsibleWorkflowNodeJobID(string) (uuid.UUID, error) { return f.resolve() }
 
 func (f *fakeResolver) UserInOrg(uuid.UUID, uuid.UUID) (bool, error) {
+	return f.member, f.memberErr
+}
+
+func (f *fakeResolver) CallerInOrg(context.Context, uuid.UUID, uuid.UUID) (bool, error) {
+	f.callerLookups++
 	return f.member, f.memberErr
 }
 

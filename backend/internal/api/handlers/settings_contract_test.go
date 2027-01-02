@@ -27,12 +27,14 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	v2handlers "github.com/michielvha/stackweaver/backend/internal/api/v2/handlers"
 	"github.com/michielvha/stackweaver/backend/internal/services/apikey"
 	"github.com/michielvha/stackweaver/backend/internal/services/auth"
 	"github.com/michielvha/stackweaver/backend/internal/services/rbac"
 	"github.com/michielvha/stackweaver/backend/internal/services/sessions"
 	"github.com/michielvha/stackweaver/backend/internal/services/totp"
 	"github.com/michielvha/stackweaver/core/dbtest"
+	"github.com/michielvha/stackweaver/core/dbtest/testschema"
 	"github.com/michielvha/stackweaver/core/models"
 	"github.com/michielvha/stackweaver/core/repository"
 	"gorm.io/gorm"
@@ -125,6 +127,9 @@ func setupSettingsContract(t *testing.T) *settingsFixture {
 	if err != nil {
 		t.Fatalf("connect test db: %v", err)
 	}
+	if err := testschema.Ensure(db); err != nil {
+		t.Fatalf("preparing the test schema: %v", err)
+	}
 	sfx := uuid.NewString()[:8]
 	user := &models.User{ID: uuid.New(), ZitadelSubject: "settings-" + sfx, Email: "settings-" + sfx + "@test.local"}
 	org := &models.Organization{ID: uuid.New(), Name: "settings-" + sfx}
@@ -149,7 +154,9 @@ func setupSettingsContract(t *testing.T) *settingsFixture {
 	f := &settingsFixture{db: db, user: user, orgID: org.ID.String(), twoFA: &fakeTwoFactor{password: "old-password"}, sessions: &fakeSessions{}, browser: &fakeBrowserSessions{}}
 	totpHandler := &TOTPHandler{totpService: f.twoFA, authService: authService}
 	sessionsHandler := &SessionsHandler{sessionsService: f.sessions, authService: authService, browserSessions: f.browser}
-	keys := NewAPIKeyHandler(apikey.NewService(repository.NewAPIKeyRepository(db), orgRepo, projectRepo, teamRepo), authService, nil, rbac.NewServiceWithTeams(orgRepo, teamRepo, projectRepo))
+	keyService := apikey.NewService(repository.NewAPIKeyRepository(db), orgRepo, projectRepo, teamRepo)
+	keys := NewAPIKeyHandler(keyService, authService, nil, rbac.NewServiceWithTeams(orgRepo, teamRepo, projectRepo))
+	tokens := v2handlers.NewTokenHandlerV2(keyService, authService)
 
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
@@ -173,6 +180,8 @@ func setupSettingsContract(t *testing.T) *settingsFixture {
 	s.GET("/api-keys", keys.ListAPIKeys)
 	s.POST("/api-keys", keys.CreateAPIKey)
 	s.DELETE("/api-keys/:id", keys.DeleteAPIKey)
+	r.POST("/api/v2/tokens", tokens.Create)
+	r.DELETE("/api/v2/tokens/:id", tokens.Delete)
 	f.router = r
 	return f
 }
@@ -369,6 +378,86 @@ func TestSettingsContract(t *testing.T) {
 			t.Errorf("deleting a missing key: got %d %s, want 404", code, raw)
 		}
 	})
+}
+
+func TestSettingsCredentialManagement(t *testing.T) {
+	f := setupSettingsContract(t)
+	const settings = "/api/v2/settings/api-keys"
+	const personal = "/api/v2/tokens"
+	orgID := uuid.MustParse(f.orgID)
+	keys := repository.NewAPIKeyRepository(f.db)
+	service := apikey.NewService(keys, repository.NewOrganizationRepository(f.db), repository.NewProjectRepository(f.db), repository.NewTeamRepository(f.db))
+
+	// A running launcher uses the credential minted at registration. Its registrant can
+	// still see and revoke their own automation key.
+	key := oneSettingsResource(t, f.doc(t, http.MethodPost, settings,
+		`{"data":{"type":"api-keys","attributes":{"name":"ci","scopes":["org:`+f.orgID+`:read"]}}}`, http.StatusCreated), "api-keys")
+	launcher, secret, err := service.CreateRunnerToken(f.user.ID, uuid.New(), orgID, uuid.New(), "runner-edge")
+	if err != nil {
+		t.Fatalf("minting the launcher credential: %v", err)
+	}
+	if _, err := service.VerifyAPIKey(secret); err != nil {
+		t.Fatalf("verifying the new launcher credential: %v", err)
+	}
+	otherLauncher, otherSecret, err := service.CreateRunnerToken(f.user.ID, uuid.New(), orgID, uuid.New(), "runner-other")
+	if err != nil {
+		t.Fatalf("minting the second launcher credential: %v", err)
+	}
+	token := oneSettingsResource(t, f.doc(t, http.MethodPost, personal,
+		`{"data":{"type":"tokens","attributes":{"description":"cli"}}}`, http.StatusCreated), "tokens")
+
+	dedicated := map[string]*models.APIKey{
+		"organization": {IsOrgToken: true},
+		"audit trail":  {IsAuditToken: true},
+		"team":         {IsTeamToken: true},
+		"agent pool":   {IsAgentToken: true},
+		"just-in-time": {IsAgentToken: true, IsJITToken: true},
+	}
+	for name, credential := range dedicated {
+		credential.UserID = &f.user.ID
+		credential.Kind = models.APIKeyKindOrg
+		credential.OrganizationID = &orgID
+		credential.Name = name
+		if err := keys.Create(credential); err != nil {
+			t.Fatalf("storing the %s credential: %v", name, err)
+		}
+	}
+
+	listed := settingsCollection(t, f.doc(t, http.MethodGet, settings, "", http.StatusOK), "api-keys")
+	if len(listed) != 1 || listed[0].ID != key.ID {
+		names := make([]any, 0, len(listed))
+		for _, item := range listed {
+			names = append(names, item.Attributes["name"])
+		}
+		t.Errorf("API Keys listed %v, want [ci]", names)
+	}
+
+	for _, tc := range []struct{ name, path string }{
+		{"launcher in API Keys", settings + "/" + launcher.ID.String()},
+		{"launcher in personal tokens", personal + "/" + otherLauncher.ID.String()},
+		{"API key in personal tokens", personal + "/" + key.ID},
+		{"personal token in API Keys", settings + "/" + token.ID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.doc(t, http.MethodDelete, tc.path, "", http.StatusNotFound)
+		})
+	}
+	for name, credential := range dedicated {
+		t.Run(name, func(t *testing.T) {
+			f.doc(t, http.MethodDelete, settings+"/"+credential.ID.String(), "", http.StatusNotFound)
+		})
+	}
+
+	if _, err := service.VerifyAPIKey(secret); err != nil {
+		t.Errorf("verifying the launcher credential after Settings deletes: %v", err)
+	}
+	if _, err := service.VerifyAPIKey(otherSecret); err != nil {
+		t.Errorf("verifying the launcher credential after personal token deletes: %v", err)
+	}
+	if !t.Failed() {
+		f.doc(t, http.MethodDelete, settings+"/"+key.ID, "", http.StatusNoContent)
+		f.doc(t, http.MethodDelete, personal+"/"+token.ID, "", http.StatusNoContent)
+	}
 }
 
 // TestCreateAPIKey_RegistrationScopeNeedsAgentPoolPermission: a launcher registration key lets a

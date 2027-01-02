@@ -52,7 +52,7 @@ func TestTeamCreate_OrganizationAccessFailureRollsBackTeam(t *testing.T) {
 	name := "retry-team"
 	path := "/api/v2/organizations/" + f.org.Name + "/teams"
 	body := storedAsSentDocument(t, "teams", map[string]any{
-		"name": name, "visibility": "organization", "organization-access": map[string]bool{"read-projects": true},
+		"name": name, "visibility": "organization", "organization-access": map[string]bool{"read-projects": true, "read-workspaces": true},
 	})
 
 	t.Run("interrupted access insert", func(t *testing.T) {

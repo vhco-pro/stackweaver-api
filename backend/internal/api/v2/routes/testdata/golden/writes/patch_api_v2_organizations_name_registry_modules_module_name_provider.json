@@ -6,6 +6,8 @@
     "body": {
       "data": {
         "attributes": {
+          "auto_publish_tags": true,
+          "description": "Relinked by the golden write harness",
           "vcs_connection_id": "\u003cuuid\u003e",
           "vcs_repository": "infra/modules"
         },
@@ -22,6 +24,12 @@
             "attributes": {
               "type": "object",
               "properties": {
+                "auto_publish_tags": {
+                  "type": "boolean"
+                },
+                "description": {
+                  "type": "string"
+                },
                 "vcs-repository-id": {
                   "type": "string"
                 },
@@ -60,8 +68,8 @@
   "response": {
     "data": {
       "attributes": {
-        "auto_publish_tags": false,
-        "description": "",
+        "auto_publish_tags": true,
+        "description": "Relinked by the golden write harness",
         "name": "relink",
         "provider": "aws",
         "vcs-repository-current": "infra/modules",

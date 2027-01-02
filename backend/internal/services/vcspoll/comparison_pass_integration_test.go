@@ -178,6 +178,58 @@ func TestGenericGitComparisonPassResumesAndSerializesEffects(t *testing.T) {
 	}
 }
 
+// A Generic Git branch that is moved back to an earlier commit runs and launches that commit again, once.
+func TestGenericGitComparisonRunsACommitTheBranchWentBackTo(t *testing.T) {
+	db := testDB(t)
+	f := newTenant(t, db, repoName())
+	f.conn.Provider = models.VCSProviderGit
+	if err := db.Model(&f.conn).Update("provider", models.VCSProviderGit).Error; err != nil {
+		t.Fatal(err)
+	}
+	g := newRig(t, db, newRemote(), f)
+	ctx := t.Context()
+	if err := g.polls.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	base, a, b := sha(f.repo+"1"), sha(f.repo+"2"), sha(f.repo+"3")
+	if _, err := g.polls.RecordBaseline(ctx, f.checkpoint(t, "main").ID, base, ""); err != nil {
+		t.Fatal(err)
+	}
+	g.claim = func(context.Context, int, time.Duration, []uuid.UUID) ([]models.VCSPollTarget, error) {
+		return nil, nil
+	}
+	want := ""
+	for _, commit := range []string{a, b, a} {
+		cp := f.checkpoint(t, "main")
+		if err := g.pollBranch(ctx, &repo{conn: &f.conn, target: f.target(t)}, cp, vcs.BranchState{Commit: commit}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Model(&models.VCSComparison{}).
+			Where("checkpoint_id = ? AND head_commit = ? AND status = ?", cp.ID, commit, models.VCSComparisonPending).
+			Select("status", "result", "reason", "decided_at").Updates(map[string]any{
+			"status": models.VCSComparisonDecided, "result": models.VCSComparisonUnknown, "reason": "timeout", "decided_at": time.Now(),
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+		want = strings.TrimSpace(want + " " + commit)
+		for range 2 {
+			if err := g.Tick(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got := f.launched(t); got != want {
+				t.Errorf("at %s: launched for %q, want %q", commit, got, want)
+			}
+			if got := f.ran(t); got != want {
+				t.Errorf("at %s: ran %q, want %q", commit, got, want)
+			}
+		}
+		if got := f.checkpoint(t, "main").Commit; got != commit {
+			t.Fatalf("the checkpoint is at %s, want %s", got, commit)
+		}
+		f.finish(t)
+	}
+}
+
 func TestGenericGitComparisonEffectBudgetsAndRotation(t *testing.T) {
 	db := testDB(t)
 	tenants := make([]*tenant, 9)

@@ -61,8 +61,12 @@ func setupTokenBindingFixture(t *testing.T) *tokenBindingFixture {
 		orgC: &models.Organization{ID: uuid.New(), Name: "actbind-c-" + sfx, UserTokensEnabled: new(false)},
 	}
 	uid := f.user.ID
+	// The user owns organization A, so that its key reads events about no project or workspace too and
+	// what this test sees missing is missing by the key's binding.
+	owners := &models.Team{ID: uuid.New(), OrganizationID: f.orgA.ID, Name: "owners"}
 	seed := []any{
 		f.user, f.orgA, f.orgB, f.orgC,
+		owners, &models.TeamMember{ID: uuid.New(), TeamID: owners.ID, UserID: uid},
 		&models.OrganizationMember{ID: uuid.New(), OrganizationID: f.orgA.ID, UserID: uid},
 		&models.OrganizationMember{ID: uuid.New(), OrganizationID: f.orgB.ID, UserID: uid},
 		&models.OrganizationMember{ID: uuid.New(), OrganizationID: f.orgC.ID, UserID: uid},
@@ -184,8 +188,38 @@ func TestActivitiesTokenBinding(t *testing.T) {
 	}{
 		{"OrgBoundTokenReadsOnlyItsOrganization", testActivities_OrgBoundTokenReadsOnlyItsOrganization},
 		{"UserTokenHonoursOrganizationTokenPolicy", testActivities_UserTokenHonoursOrganizationTokenPolicy},
+		{"MalformedFilters", testActivities_MalformedFilters},
 	} {
 		t.Run(tc.name, func(t *testing.T) { tc.run(t, f) })
+	}
+}
+
+func testActivities_MalformedFilters(t *testing.T, f *tokenBindingFixture) {
+	for _, tc := range []struct {
+		path, parameter string
+	}{
+		{"/activities?organization_id=not-a-uuid", "organization_id"},
+		{"/activities/recent?organization_id=not-a-uuid", "organization_id"},
+		{"/activities?organization_id=" + f.orgA.ID.String() + "&user_id=not-a-uuid", "user_id"},
+	} {
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tc.path, nil)
+		response := httptest.NewRecorder()
+		f.router.ServeHTTP(response, request)
+		if response.Code != http.StatusBadRequest {
+			t.Errorf("%s = %d, want 400", tc.path, response.Code)
+			continue
+		}
+		var doc struct {
+			Errors []struct {
+				Detail string `json:"detail"`
+			} `json:"errors"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		if len(doc.Errors) != 1 || doc.Errors[0].Detail != tc.parameter+" must be a UUID" {
+			t.Errorf("%s response = %s", tc.path, response.Body.String())
+		}
 	}
 }
 

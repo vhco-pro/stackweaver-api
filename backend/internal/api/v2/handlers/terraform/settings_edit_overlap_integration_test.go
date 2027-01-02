@@ -258,3 +258,50 @@ func TestRunTaskURLChangeRefusesUnreadableHMACKey(t *testing.T) {
 		t.Fatal("the URL changed even though the configured credential could not be opened")
 	}
 }
+
+// A task that applies to the whole organization needs a stage: without one, new runs skip its check while
+// the task still reads as global.
+func TestRunTaskGlobalSettingsNeedAStage(t *testing.T) {
+	t.Setenv("STACKWEAVER_RUN_TASKS_ALLOW_PRIVATE", "true")
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	t.Cleanup(receiver.Close)
+	f := setupWorkspaceByIDAuthzFixture(t)
+	tasks := repository.NewRunTaskRepository(f.db)
+	orgs := repository.NewOrganizationRepository(f.db)
+	cipher, err := crypto.NewCryptoService([]byte("0123456789abcdef0123456789abcdef"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewRunTaskHandlerV2(tasks, repository.NewWorkspaceTaskRepository(f.db), orgs,
+		auth.NewService(repository.NewUserRepository(f.db)),
+		rbac.NewServiceWithTeams(orgs, repository.NewTeamRepository(f.db), repository.NewProjectRepository(f.db)),
+		cipher, runtask.NewService(cipher))
+	f.router.PATCH("/tasks/:id", h.Update)
+	f.router.POST("/organizations/:name/tasks", h.Create)
+	t.Cleanup(func() { f.db.Delete(&models.RunTask{}, "organization_id = ?", f.org.ID) })
+
+	task := &models.RunTask{
+		OrganizationID: f.org.ID, Name: "global", URL: receiver.URL, Enabled: true, GlobalEnabled: true,
+		GlobalStages: models.StringArray{"post_plan"}, GlobalEnforcementLevel: "mandatory",
+	}
+	if err := tasks.Create(task); err != nil {
+		t.Fatal(err)
+	}
+	send := func(method, path, attributes string) int {
+		t.Helper()
+		return wsAuthzRecord(t, f, method, path, `{"data":{"type":"tasks","attributes":`+attributes+`}}`, f.owner.ID).Code
+	}
+	if code := send(http.MethodPatch, "/tasks/"+task.ID, `{"global-configuration":{"stages":[]}}`); code != http.StatusUnprocessableEntity {
+		t.Errorf("clearing the stages of a global task = %d, want 422", code)
+	}
+	var stored models.RunTask
+	if err := f.db.First(&stored, "id = ?", task.ID).Error; err != nil || len(stored.GlobalStages) != 1 {
+		t.Errorf("the stored stages are %v, %v, want post_plan", stored.GlobalStages, err)
+	}
+	if code := send(http.MethodPost, "/organizations/"+f.org.Name+"/tasks", `{"name":"none","url":"`+receiver.URL+`","global-configuration":{"enabled":true}}`); code != http.StatusUnprocessableEntity {
+		t.Errorf("creating a global task without stages = %d, want 422", code)
+	}
+	if code := send(http.MethodPatch, "/tasks/"+task.ID, `{"global-configuration":{"enabled":false,"stages":[]}}`); code != http.StatusOK {
+		t.Errorf("clearing the stages while turning the task off for the organization = %d, want 200", code)
+	}
+}

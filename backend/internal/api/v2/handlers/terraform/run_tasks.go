@@ -172,7 +172,7 @@ func (h *RunTaskHandlerV2) authOrg(c *gin.Context, orgName string, write bool, m
 	}
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		taskError(c, http.StatusNotFound, "Not Found", missing)
+		jsonapi.WriteLookupError(c, err, missing)
 		return nil, false
 	}
 	if write {
@@ -186,7 +186,11 @@ func (h *RunTaskHandlerV2) authOrg(c *gin.Context, orgName string, write bool, m
 		return nil, false
 	}
 	inOrg, err := h.rbacService.UserInOrg(c.Request.Context(), user.ID, org.ID)
-	if err != nil || !inOrg {
+	if err != nil {
+		jsonapi.WriteLookupError(c, err, missing)
+		return nil, false
+	}
+	if !inOrg {
 		taskError(c, http.StatusNotFound, "Not Found", missing)
 		return nil, false
 	}
@@ -197,12 +201,12 @@ func (h *RunTaskHandlerV2) authOrg(c *gin.Context, orgName string, write bool, m
 func (h *RunTaskHandlerV2) loadForCaller(c *gin.Context, write bool) (*models.RunTask, *models.Organization, bool) {
 	t, err := h.repo.GetByID(c.Param("id"))
 	if err != nil {
-		taskError(c, http.StatusNotFound, "Not Found", "Run task not found")
+		jsonapi.WriteLookupError(c, err, "Run task not found")
 		return nil, nil, false
 	}
 	org, err := h.orgRepo.GetByID(t.OrganizationID)
 	if err != nil {
-		taskError(c, http.StatusNotFound, "Not Found", "Run task not found")
+		jsonapi.WriteLookupError(c, err, "Run task not found")
 		return nil, nil, false
 	}
 	authedOrg, ok := h.authOrg(c, org.Name, write, "Run task not found")
@@ -292,6 +296,10 @@ func (h *RunTaskHandlerV2) Create(c *gin.Context) {
 				return
 			}
 			t.GlobalEnforcementLevel = *g.EnforcementLevel
+		}
+		if t.GlobalEnabled && len(t.GlobalStages) == 0 {
+			taskError(c, http.StatusUnprocessableEntity, "Invalid Attribute", "global-configuration stages must name at least one stage while the task is enabled for the organization")
+			return
 		}
 	}
 
@@ -435,6 +443,10 @@ func (h *RunTaskHandlerV2) Update(c *gin.Context) {
 				return
 			}
 			t.GlobalEnforcementLevel = *g.EnforcementLevel
+		}
+		if t.GlobalEnabled && len(t.GlobalStages) == 0 {
+			taskError(c, http.StatusUnprocessableEntity, "Invalid Attribute", "global-configuration stages must name at least one stage while the task is enabled for the organization")
+			return
 		}
 	}
 

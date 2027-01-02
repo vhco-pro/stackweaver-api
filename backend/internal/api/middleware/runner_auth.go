@@ -263,6 +263,20 @@ func RequireRunnerToken() gin.HandlerFunc {
 	}
 }
 
+// CanonicalJobID refuses a job ID that is a UUID in another spelling than the API's own, before anything is
+// stored: a job's tokens and records are found by the text of its ID. A launcher sends the ID it was offered.
+func CanonicalJobID() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		id := c.Param("id")
+		if parsed, err := uuid.Parse(id); err == nil && parsed.String() != id {
+			jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "send the job ID as the API writes it: lower case, with hyphens")
+			c.Abort()
+			return
+		}
+		c.Next()
+	}
+}
+
 // JobData guards a route that hands out or accepts one job's data: its artifacts, its playbook
 // snapshot, its state, its plan, its snapshot upload (#933, D1, AC3). Only the job token an
 // admitted attempt's executor holds reaches them; every launcher token is refused (#1276, D4), so

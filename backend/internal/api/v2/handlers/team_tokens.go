@@ -9,7 +9,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/michielvha/logger"
 	"github.com/michielvha/stackweaver/backend/internal/api/v2/jsonapi"
 	"github.com/michielvha/stackweaver/backend/internal/services/apikey"
 	"github.com/michielvha/stackweaver/backend/internal/services/auth"
@@ -72,9 +71,9 @@ func (h *TeamTokenHandlerV2) resolveTeamOwner(c *gin.Context) (*models.Team, boo
 		return nil, false
 	}
 
-	team, err := h.teamRepo.GetByID(teamID)
-	if err != nil {
-		jsonAPIError(c, http.StatusNotFound, "Not Found", "Team not found")
+	// A team the caller does not see is answered as one that does not exist.
+	team, ok := visibleTeamByID(c, h.rbacService, h.teamRepo, user.ID, teamID)
+	if !ok {
 		return nil, false
 	}
 
@@ -84,20 +83,10 @@ func (h *TeamTokenHandlerV2) resolveTeamOwner(c *gin.Context) (*models.Team, boo
 		return nil, false
 	}
 	if !owner {
-		// A team the caller does not see is answered as one that does not exist (rbac.SeesTeam).
-		// One whose visibility could not be decided is answered the same way, and logged.
-		sees, err := h.rbacService.SeesTeam(c.Request.Context(), user.ID, team)
-		if err != nil {
-			logger.Warnf("team tokens: deciding whether user %s sees team %s failed: %v", user.ID, team.ID, err)
-		}
-		if err != nil || !sees {
-			jsonAPIError(c, http.StatusNotFound, "Not Found", "Team not found")
-			return nil, false
-		}
 		jsonAPIError(c, http.StatusForbidden, "Forbidden", "Only organization owners can manage team tokens")
 		return nil, false
 	}
-	return team, true
+	return &team.Team, true
 }
 
 // teamTokenResource builds the JSON:API resource for a team token. token is the plaintext, included

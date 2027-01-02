@@ -16,6 +16,7 @@ package ansible
 
 import (
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -227,6 +228,14 @@ func TestNotificationTestSend_Email(t *testing.T) {
 			return
 		}
 		received <- string(message)
+		// Keep the connection open after accepting DATA without answering QUIT.
+		if command, err := smtp.ReadLine(); err != nil || command != "QUIT" {
+			t.Errorf("SMTP command = %q, %v, want QUIT", command, err)
+			return
+		}
+		if _, err := io.Copy(io.Discard, conn); err != nil {
+			t.Errorf("waiting for the client to close after accepting DATA: %v", err)
+		}
 	}()
 
 	if code, body := h.send(t, id); code != http.StatusNoContent {
@@ -235,6 +244,7 @@ func TestNotificationTestSend_Email(t *testing.T) {
 	if message := <-received; !strings.Contains(message, "Subject: [Stackweaver]") {
 		t.Error("SMTP sink did not receive the Ansible test message")
 	}
+	<-received
 	if err := listener.Close(); err != nil {
 		t.Fatal(err)
 	}

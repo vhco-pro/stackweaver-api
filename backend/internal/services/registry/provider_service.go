@@ -59,14 +59,29 @@ func (s *ProviderService) ListVisibleProviders(f repository.ProviderListFilter, 
 	return s.providerRepo.ListVisible(f, privateOrgs, limit, offset)
 }
 
-// GetProvider gets a provider by namespace and name
-func (s *ProviderService) GetProvider(ctx context.Context, namespace, name string) (*models.Provider, error) {
+// ResolveProvider reads the provider identity and visibility at a registry protocol address.
+func (s *ProviderService) ResolveProvider(ctx context.Context, namespace, name string) (*models.Provider, error) {
 	org, err := s.orgRepo.WithContext(ctx).GetByNameCaseInsensitive(namespace)
 	if err != nil {
 		return nil, err
 	}
 
-	return s.providerRepo.WithContext(ctx).GetByOrganizationAndName(org.ID, name)
+	return s.providerRepo.WithContext(ctx).ResolveRegistryProvider(org.ID, name)
+}
+
+// GetProviderDetails loads metadata and associations for the resolved provider.
+func (s *ProviderService) GetProviderDetails(ctx context.Context, id uuid.UUID) (*models.Provider, error) {
+	return s.providerRepo.WithContext(ctx).GetByID(id)
+}
+
+// ResolvePublication reads a provider version without its platforms.
+func (s *ProviderService) ResolvePublication(ctx context.Context, providerID uuid.UUID, version string) (*models.ProviderVersion, error) {
+	return s.providerVersionRepo.WithContext(ctx).ResolvePublication(providerID, version)
+}
+
+// GetProviderPlatform reads the binary for a specific publication.
+func (s *ProviderService) GetProviderPlatform(ctx context.Context, id uuid.UUID, os, arch string) (*models.ProviderPlatform, error) {
+	return s.providerPlatformRepo.WithContext(ctx).GetByVersionAndPlatform(id, os, arch)
 }
 
 // GetProviderVersions lists all versions for a provider
@@ -85,7 +100,7 @@ func (s *ProviderService) GetProviderVersion(ctx context.Context, providerID uui
 }
 
 // TrackDownload records a download event
-func (s *ProviderService) TrackDownload(providerPlatformID uuid.UUID, ipAddress, userAgent string) error {
+func (s *ProviderService) TrackDownload(providerPlatformID, publicationID uuid.UUID, ipAddress, userAgent string) error {
 	download := &models.ProviderDownload{
 		ProviderPlatformID: providerPlatformID,
 		IPAddress:          ipAddress,
@@ -97,13 +112,7 @@ func (s *ProviderService) TrackDownload(providerPlatformID uuid.UUID, ipAddress,
 		return err
 	}
 
-	// Get platform to increment version downloads
-	platform, err := s.providerPlatformRepo.GetByID(providerPlatformID)
-	if err == nil {
-		_ = s.providerVersionRepo.IncrementDownloads(platform.ProviderVersionID)
-	}
-
-	return nil
+	return s.providerVersionRepo.IncrementDownloads(publicationID)
 }
 
 // GetDownloadStats gets download statistics for a provider platform

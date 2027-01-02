@@ -31,6 +31,9 @@ type Dispatcher struct {
 	WorkItems   *coreansible.WorkItemService
 	// Captures queues the runs that changes create by workspace. Every dispatcher of a process shares it.
 	Captures *keyqueue.Queue
+	// InventoryQueue queues the syncs and launches that changes start by inventory, so that they hold one
+	// pooled connection between them. The API shares it with its Ansible routes.
+	InventoryQueue *keyqueue.Queue
 	// Polls holds the last commit handled per branch.
 	Polls *repository.VCSPollRepository
 	// Templates and Jobs launch the job templates that opted into push launches.

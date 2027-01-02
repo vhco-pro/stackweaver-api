@@ -13,6 +13,7 @@
 package handlers
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -22,6 +23,7 @@ import (
 	"github.com/michielvha/stackweaver/backend/internal/services/rbac"
 	"github.com/michielvha/stackweaver/core/models"
 	"github.com/michielvha/stackweaver/core/repository"
+	"gorm.io/gorm"
 )
 
 func TestAuthzAnsibleConfig_SessionReads(t *testing.T) {
@@ -33,6 +35,7 @@ func TestAuthzAnsibleConfig_SessionReads(t *testing.T) {
 	project := &models.Project{ID: uuid.New(), OrganizationID: orgA.ID, Name: "acfg-" + sfx}
 	otherProject := &models.Project{ID: uuid.New(), OrganizationID: orgA.ID, Name: "acfg-other-" + sfx}
 	workspace := &models.Workspace{ID: "ws-acfg-" + sfx, Name: "acfg-" + sfx, ProjectID: project.ID}
+	foreign := &models.Project{ID: uuid.New(), OrganizationID: orgB.ID, Name: "foreign-" + sfx}
 	users := map[string]*models.User{}
 	for _, name := range []string{"member", "reader", "outsider", "ansible manager", "workspace manager", "project writer"} {
 		users[name] = &models.User{ID: uuid.New(), ZitadelSubject: "acfg-" + strings.ReplaceAll(name, " ", "-") + "-" + sfx, Email: "acfg-" + strings.ReplaceAll(name, " ", "-") + "-" + sfx + "@test.local"}
@@ -43,7 +46,7 @@ func TestAuthzAnsibleConfig_SessionReads(t *testing.T) {
 	orgConfig := &models.AnsibleConfig{ID: uuid.New(), OrganizationID: &orgA.ID, ConfigContent: "[defaults]\nforks=10\nremote_user=hidden-fixture\n", CreatedByID: users["reader"].ID, UpdatedByID: users["reader"].ID}
 	projectConfig := &models.AnsibleConfig{ID: uuid.New(), ProjectID: &project.ID, ConfigContent: "[defaults]\nforks=5\nremote_user=hidden-fixture\n", CreatedByID: users["reader"].ID, UpdatedByID: users["reader"].ID}
 
-	rows := []any{orgA, orgB, project, otherProject, workspace, memberTeam, readerTeam, outsiderTeam}
+	rows := []any{orgA, orgB, project, otherProject, foreign, workspace, memberTeam, readerTeam, outsiderTeam}
 	for _, u := range users {
 		rows = append(rows, u)
 	}
@@ -80,7 +83,7 @@ func TestAuthzAnsibleConfig_SessionReads(t *testing.T) {
 		db.Where("team_id IN ?", teamIDs).Delete(&models.TeamMember{})
 		db.Where("id IN ?", teamIDs).Delete(&models.Team{})
 		db.Where("id = ?", workspace.ID).Delete(&models.Workspace{})
-		db.Where("id IN ?", []uuid.UUID{project.ID, otherProject.ID}).Delete(&models.Project{})
+		db.Where("id IN ?", []uuid.UUID{project.ID, otherProject.ID, foreign.ID}).Delete(&models.Project{})
 		db.Where("organization_id IN ?", []uuid.UUID{orgA.ID, orgB.ID}).Delete(&models.OrganizationMember{})
 		db.Where("id IN ?", []uuid.UUID{orgA.ID, orgB.ID}).Delete(&models.Organization{})
 		for _, u := range users {
@@ -291,4 +294,25 @@ func TestAuthzAnsibleConfig_SessionReads(t *testing.T) {
 			}
 		})
 	}
+	t.Run("foreign project during a preload failure", func(t *testing.T) {
+		const hook = "test:project_workspaces_unavailable"
+		if err := db.Callback().Query().Before("gorm:query").Register(hook, func(tx *gorm.DB) {
+			if tx.Statement.Table == "workspaces" {
+				_ = tx.AddError(errors.New("workspace preload unavailable"))
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := db.Callback().Query().Remove(hook); err != nil {
+				t.Error(err)
+			}
+		}()
+		base := "/api/v2/organizations/" + orgA.Name + "/ansible-config/effective?project_id="
+		got := authzRequest(t, router, http.MethodGet, base+foreign.ID.String(), users["reader"].ID, nil)
+		want := authzRequest(t, router, http.MethodGet, base+uuid.NewString(), users["reader"].ID, nil)
+		if want.Code != http.StatusNotFound || got.Code != want.Code || got.Body.String() != want.Body.String() {
+			t.Errorf("foreign project answers %d %s, absent %d %s", got.Code, got.Body, want.Code, want.Body)
+		}
+	})
 }

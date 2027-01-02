@@ -94,6 +94,16 @@ func authorizeRegistryRead(c *gin.Context, authService *auth.Service, orgRepo *r
 	return false
 }
 
+// writeRegistryResourceLookupError preserves the registry's authentication challenge
+// for missing artifacts and reports an unavailable lookup in the registry format.
+func writeRegistryResourceLookupError(c *gin.Context, authService *auth.Service, err error) {
+	if jsonapi.LookupNamesNoRecord(err) {
+		writeRegistryMissing(c, authService)
+		return
+	}
+	jsonapi.WriteRegistryLookupError(c, err, "Not found")
+}
+
 // writeRegistryMissing is the one answer for an artifact that does not exist and for a private one
 // the caller may not read, so neither its status nor its body confirms that a private artifact
 // exists: 401 to a caller without a valid token, which is what makes a CLI ask for credentials,

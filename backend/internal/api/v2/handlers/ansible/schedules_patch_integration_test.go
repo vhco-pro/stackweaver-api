@@ -214,3 +214,17 @@ func TestSchedulePatch_ListMetaWorkflowAndSourceFilter(t *testing.T) {
 		t.Errorf("malformed source id: %d", rec.Code)
 	}
 }
+
+// A schedule cannot lose its name.
+func TestSchedulePatch_RefusesABlankName(t *testing.T) {
+	f := setupErrorEnvelope(t)
+	before := f.scheduleRow(t, f.scheduleID).Name
+	for _, name := range []string{"", "  "} {
+		if rec, _ := f.patchSchedule(t, f.scheduleID, map[string]any{"name": name}); rec.Code != http.StatusUnprocessableEntity {
+			t.Errorf("renaming to %q = %d, want 422", name, rec.Code)
+		}
+	}
+	if got := f.scheduleRow(t, f.scheduleID).Name; got != before {
+		t.Errorf("name = %q after the refused renames, want %q", got, before)
+	}
+}

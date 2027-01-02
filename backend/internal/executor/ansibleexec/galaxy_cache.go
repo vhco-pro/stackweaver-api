@@ -568,7 +568,12 @@ func extractTarGz(path, dir string) error {
 			if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
 				return err
 			}
-			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600) //nolint:gosec // G304: inside dir
+			// ansible-galaxy gives an executable file of the directory to the collection as one.
+			mode := os.FileMode(0o600)
+			if h.Mode&0o100 != 0 {
+				mode = 0o700
+			}
+			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode) //nolint:gosec // G304: inside dir
 			if err != nil {
 				return err
 			}

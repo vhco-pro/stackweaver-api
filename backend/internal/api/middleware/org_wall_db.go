@@ -742,6 +742,10 @@ func (r *dbOrgResolver) UserInOrg(userID, orgID uuid.UUID) (bool, error) {
 	return r.org.UserInOrg(userID, orgID)
 }
 
+func (r *dbOrgResolver) CallerInOrg(ctx context.Context, userID, orgID uuid.UUID) (bool, error) {
+	return r.rbac.UserInOrg(ctx, userID, orgID)
+}
+
 func (r *dbOrgResolver) OrgDisallowsUserTokens(orgID uuid.UUID) (bool, error) {
 	o, err := r.org.GetByID(orgID)
 	if err != nil {

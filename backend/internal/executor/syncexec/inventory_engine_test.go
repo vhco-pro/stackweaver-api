@@ -7,6 +7,7 @@ package syncexec
 
 import (
 	"encoding/json"
+	"fmt"
 	"maps"
 	"os"
 	"os/exec"
@@ -145,5 +146,77 @@ func TestInventoryEngine_PointerFiles(t *testing.T) {
 	}
 	if t.Failed() {
 		t.Logf("Ansible reports the variables %s", strings.Join(slices.Sorted(maps.Keys(seen)), ", "))
+	}
+}
+
+// A sync of a directory gives what Ansible gives when it reads the directory itself (#1320, AC-01). Each
+// name that Ansible skips holds a host of its own, which would show in one of the two.
+func TestInventoryEngine_Directory(t *testing.T) {
+	needAnsibleInventory(t)
+	files := map[string]string{
+		"prod/10-hosts":              "[web]\nweb1 role=front\nweb2 role=back\n",
+		"prod/20-db.yml":             "db:\n  hosts:\n    db1:\n      role: data\n",
+		"prod/30-more.toml":          "[cache.hosts.cache1]\nrole = \"cache\"\n",
+		"prod/99-groups.yml":         "plugin: ansible.builtin.constructed\nuse_vars_plugins: true\ngroups:\n  fronts: role == 'front'\n  sized: size is defined\n",
+		"prod/group_vars/web.yml":    "size: 3\n",
+		"prod/host_vars/db1.yml":     "disk: big\n",
+		"prod/.hidden":               "hidden\n",
+		"prod/vars_plugins":          "plugins\n",
+		"prod/old.bak/hosts":         "directory\n",
+		"group_vars/web.yml":         "above: true\n",
+		"prod/group_vars/README.txt": "none",
+	}
+	// Written out, so that a name missing from the product's list shows here.
+	for i, ext := range []string{".pyc", ".pyo", ".swp", ".bak", "~", ".rpm", ".md", ".txt", ".rst", ".orig", ".cfg", ".retry"} {
+		files["prod/skipped"+ext] = fmt.Sprintf("skipped%d\n", i)
+		files["prod/ended"+ext+"\n"] = fmt.Sprintf("ended%d\n", i) // Ansible's rule ends before a last line break
+	}
+	a := newGitHost(t)
+	a.commit("org/inventory", files, nil)
+	f := inventoryCapture(a)
+	f.arts.InventoryPath = "prod"
+	got := f.parsed(t)
+
+	dir := t.TempDir()
+	for name, content := range files {
+		writeFile(t, dir, name, content)
+	}
+	cmd := exec.CommandContext(t.Context(), "ansible-inventory", "-i", filepath.Join(dir, "prod"), "--list", "--export") //nolint:gosec // G204: the test's own directory
+	cmd.Dir, cmd.Env = t.TempDir(), []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "ANSIBLE_HOME=" + filepath.Join(dir, ".ansible")}
+	plain, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want, have any
+	if err := json.Unmarshal(plain, &want); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(f.complete.WorkResult.Inventory, &have); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(have, want) {
+		t.Errorf("the sync gives\n%s\nwant what Ansible gives for the directory\n%s", f.complete.WorkResult.Inventory, plain)
+	}
+	for group, hosts := range map[string][]string{"fronts": {"web1"}, "sized": {"web1", "web2"}, "db": {"db1"}, "cache": {"cache1"}} {
+		if !slices.Equal(got.groups[group].Hosts, hosts) {
+			t.Errorf("the group %s has %v, want %v", group, got.groups[group].Hosts, hosts)
+		}
+	}
+}
+
+// A program among the files of a directory fails the sync by its name and does not run (#1320, AC-03).
+func TestInventoryEngine_DirectoryScript(t *testing.T) {
+	needAnsibleInventory(t)
+	marker := filepath.Join(t.TempDir(), "ran")
+	a := newGitHost(t)
+	a.commit("org/inventory", map[string]string{"prod/hosts": "web1\n", "prod/50-cloud": "#!/bin/sh\ntouch '" + marker + "'\necho '{}'\n"}, nil)
+	chmodX(t, filepath.Join(a.workDir("org/inventory"), "prod", "50-cloud"))
+	a.git("org/inventory", "commit", "-qam", "make it a program")
+	a.git("org/inventory", "push", "-q", filepath.Join(a.root, "served", "org/inventory.git"), "main")
+	f := inventoryCapture(a)
+	f.arts.InventoryPath = "prod"
+	f.mustFail(t, "prod/50-cloud is a script")
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("the program ran")
 	}
 }

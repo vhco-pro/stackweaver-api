@@ -27,6 +27,7 @@ import (
 	coreaudit "github.com/michielvha/stackweaver/core/audit"
 	"github.com/michielvha/stackweaver/core/models"
 	"github.com/michielvha/stackweaver/core/repository"
+	"github.com/michielvha/stackweaver/core/tofu"
 	"gorm.io/gorm"
 )
 
@@ -61,6 +62,12 @@ func NewProjectHandlerV2(projectRepo *repository.ProjectRepository, orgRepo *rep
 		activityService: activityService,
 		rbacService:     rbacService,
 	}
+}
+
+// inheritedVersionDetail refuses an OpenTofu version of a project or an organization. What a workspace
+// inherits is used as it stands, so a constraint or latest, which a workspace may set, would fail its runs.
+func inheritedVersionDetail(attribute string) string {
+	return attribute + " must be an exact version such as 1.9.0"
 }
 
 // applyProjectSettings applies tfe_project_settings attributes (default execution mode + default agent
@@ -123,7 +130,11 @@ func (h *ProjectHandlerV2) applyProjectSettings(project *models.Project, attrs p
 	// without its own inherits. Empty resets to inherit from the organization. It is not a TFE execution
 	// setting, so it never marks the project overwritten.
 	if attrs.TofuVersion != nil {
-		project.TofuVersion = strings.TrimSpace(*attrs.TofuVersion)
+		version := strings.TrimSpace(*attrs.TofuVersion)
+		if version != "" && tofu.ValidateVersion(version) != nil {
+			return inheritedVersionDetail("tofu-version"), false
+		}
+		project.TofuVersion = version
 	}
 	// The project's run images, one per engine, and its identity binding (#933, D6, D8). Empty
 	// clears the selection to inherit from the organization.
@@ -408,7 +419,7 @@ func (h *ProjectHandlerV2) List(c *gin.Context) {
 
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -500,13 +511,13 @@ func (h *ProjectHandlerV2) Get(c *gin.Context) {
 
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
 	project, err := h.projectRepo.GetByOrganizationAndName(org.ID, projectName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Project not found")
+		jsonapi.WriteLookupError(c, err, "Project not found")
 		return
 	}
 
@@ -563,20 +574,30 @@ func (h *ProjectHandlerV2) GetByID(c *gin.Context) {
 
 	project, err := h.projectRepo.GetByIDWithResources(projectID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Project not found")
-		return
-	}
-
-	// Verify user has access to the organization
-	org, err := h.orgRepo.GetByID(project.OrganizationID)
-	if err != nil {
-		jsonapi.WriteError(c, http.StatusInternalServerError, "Internal Server Error", "Failed to retrieve organization")
+		if !jsonapi.LookupNamesNoRecord(err) {
+			// Only a caller who may read the project is told that it could not be read.
+			row, rowErr := h.projectRepo.GetOwnRow(c.Request.Context(), projectID)
+			if rowErr != nil {
+				jsonapi.WriteLookupError(c, rowErr, "Project not found")
+				return
+			}
+			if !h.authorizeProjectRead(c, user.ID, row) {
+				return
+			}
+		}
+		jsonapi.WriteLookupError(c, err, "Project not found")
 		return
 	}
 
 	// Read access to the project, as Terraform Enterprise judges it: a grant on the project, "view
-	// all projects" or "manage all projects", or the owners team.
+	// all projects" or "manage all projects", or the owners team. It comes before the organization is
+	// loaded, whose failure would say that the project exists.
 	if !h.authorizeProjectRead(c, user.ID, project) {
+		return
+	}
+	org, err := h.orgRepo.GetByID(project.OrganizationID)
+	if err != nil {
+		jsonapi.WriteError(c, http.StatusInternalServerError, "Internal Server Error", "Failed to retrieve organization")
 		return
 	}
 
@@ -610,7 +631,7 @@ func (h *ProjectHandlerV2) Create(c *gin.Context) {
 
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -734,13 +755,13 @@ func (h *ProjectHandlerV2) Update(c *gin.Context) {
 
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
 	project, err := h.projectRepo.GetByOrganizationAndName(org.ID, projectName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Project not found")
+		jsonapi.WriteLookupError(c, err, "Project not found")
 		return
 	}
 
@@ -857,13 +878,13 @@ func (h *ProjectHandlerV2) Delete(c *gin.Context) {
 
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
 	project, err := h.projectRepo.GetByOrganizationAndName(org.ID, projectName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Project not found")
+		jsonapi.WriteLookupError(c, err, "Project not found")
 		return
 	}
 
@@ -932,7 +953,7 @@ func (h *ProjectHandlerV2) UpdateByID(c *gin.Context) {
 
 	project, err := h.projectRepo.GetByID(projectID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Project not found")
+		jsonapi.WriteLookupError(c, err, "Project not found")
 		return
 	}
 
@@ -1043,7 +1064,7 @@ func (h *ProjectHandlerV2) DeleteByID(c *gin.Context) {
 
 	project, err := h.projectRepo.GetByID(projectID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Project not found")
+		jsonapi.WriteLookupError(c, err, "Project not found")
 		return
 	}
 

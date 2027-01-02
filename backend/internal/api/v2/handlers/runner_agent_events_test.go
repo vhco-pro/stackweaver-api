@@ -16,10 +16,13 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,6 +31,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/michielvha/stackweaver/backend/internal/api/keyqueue"
 	"github.com/michielvha/stackweaver/backend/internal/api/middleware"
 	"github.com/michielvha/stackweaver/backend/internal/api/v2/handlers/ansible"
 	"github.com/michielvha/stackweaver/backend/internal/services/auth"
@@ -307,6 +312,61 @@ func TestRunnerJobEvents_StoresEventWithNextCounter(t *testing.T) {
 		if got.Timestamp.IsZero() {
 			t.Errorf("event %d has no timestamp", i)
 		}
+	}
+}
+
+func TestRunnerJobReports_RefusesDatabaseTimeout(t *testing.T) {
+	config, err := pgconn.ParseConfig("host=127.0.0.1 sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+		return nil, os.ErrDeadlineExceeded
+	}
+	_, timeout := pgconn.ConnectConfig(t.Context(), config)
+	if !pgconn.Timeout(timeout) {
+		t.Fatalf("expected a PostgreSQL connection timeout, got %v", timeout)
+	}
+
+	f := setupAgentPrepFixture(t)
+	job := f.seedJob(t, nil, f.runnerA1)
+	h := &RunnerAgentHandler{db: f.db, ansibleJobRepo: repository.NewAnsibleJobRepository(f.db)}
+	h.SetReportQueue(keyqueue.New("job report", keyqueue.Options{Timeout: time.Minute}))
+	r := f.router(func(authed *gin.RouterGroup) {
+		authed.POST("/jobs/:id/events", h.JobEvents)
+		authed.POST("/jobs/:id/output", h.JobOutput)
+	})
+	// Return the driver's timeout while the report context is still live.
+	callback := f.db.Callback().Create()
+	const name = "job-report-storage-timeout"
+	timeouts := 0
+	if err := callback.Before("gorm:create").Register(name, func(tx *gorm.DB) {
+		if tx.Statement.Table == "ansible_job_events" {
+			timeouts++
+			_ = tx.AddError(timeout)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := callback.Remove(name); err != nil {
+			t.Error(err)
+		}
+	})
+	for route, body := range map[string]any{
+		"events": JobEventRequest{Event: "galaxy_install"},
+		"output": JobOutputRequest{RunnerID: f.runnerA1.ID.String(), Output: "refused"},
+	} {
+		w := runnerDo(t, r, "a1", http.MethodPost, "/api/v2/runner/jobs/"+job.ID.String()+"/"+route, body)
+		if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") != "1" {
+			t.Errorf("%s answered %d with Retry-After %q, want 429 and 1", route, w.Code, w.Header().Get("Retry-After"))
+		}
+	}
+	if timeouts != 2 {
+		t.Errorf("injected %d storage timeouts, want 2", timeouts)
+	}
+	if events := f.jobEvents(t, job.ID); len(events) != 0 {
+		t.Errorf("stored %d events, want none", len(events))
 	}
 }
 

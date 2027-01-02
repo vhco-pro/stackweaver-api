@@ -216,7 +216,7 @@ func (h *CredentialHandler) List(c *gin.Context) {
 
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -338,7 +338,7 @@ func (h *CredentialHandler) Create(c *gin.Context) {
 
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -471,7 +471,7 @@ func (h *CredentialHandler) Get(c *gin.Context) {
 
 	credential, err := h.credentialService.GetCredential(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Credential not found")
+		jsonapi.WriteLookupError(c, err, "Credential not found")
 		return
 	}
 
@@ -540,7 +540,7 @@ func (h *CredentialHandler) writeWhereChecked(
 			return false, nil
 		}
 		if credential, err = h.credentialService.GetCredential(credential.ID); err != nil {
-			jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Credential not found")
+			jsonapi.WriteLookupError(c, err, "Credential not found")
 			return false, nil
 		}
 		if !allowed(credential) {
@@ -636,7 +636,7 @@ func (h *CredentialHandler) Update(c *gin.Context) {
 	// Fetch existing credential for RBAC check and project validation
 	existingCredential, err := h.credentialService.GetCredential(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Credential not found")
+		jsonapi.WriteLookupError(c, err, "Credential not found")
 		return
 	}
 
@@ -759,7 +759,7 @@ func (h *CredentialHandler) Delete(c *gin.Context) {
 	// Fetch credential for RBAC check
 	credential, err := h.credentialService.GetCredential(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Credential not found")
+		jsonapi.WriteLookupError(c, err, "Credential not found")
 		return
 	}
 

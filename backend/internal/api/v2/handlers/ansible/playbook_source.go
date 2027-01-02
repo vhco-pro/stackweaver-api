@@ -95,7 +95,7 @@ func (h *PlaybookHandler) readablePlaybook(c *gin.Context) (*models.AnsiblePlayb
 	}
 	playbook, err := h.playbookRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Playbook not found")
+		jsonapi.WriteLookupError(c, err, "Playbook not found")
 		return nil, false
 	}
 	user, err := h.authService.GetUserFromContext(c)
@@ -225,6 +225,12 @@ var errSnapshotFileTooLarge = errors.New("the playbook file is larger than 1 MiB
 // calls the VCS provider, so it answers for a GitHub token connection and during a provider outage.
 // GET /api/v2/ansible/playbooks/:id/snapshot-file
 func (h *PlaybookHandler) GetPlaybookSnapshotFile(c *gin.Context) {
+	h.writeSnapshotFile(c, true)
+}
+
+// writeSnapshotFile answers with the playbook's file from its published snapshot. With again, a snapshot
+// whose row or archive is gone is looked up once more: a sync that publishes a new one deletes the old one.
+func (h *PlaybookHandler) writeSnapshotFile(c *gin.Context, again bool) {
 	playbook, ok := h.readablePlaybook(c)
 	if !ok {
 		return
@@ -236,8 +242,12 @@ func (h *PlaybookHandler) GetPlaybookSnapshotFile(c *gin.Context) {
 		return
 	}
 	upload, err := h.playbookRepo.PublishedUpload(playbook)
+	if again && errors.Is(err, gorm.ErrRecordNotFound) {
+		h.writeSnapshotFile(c, false)
+		return
+	}
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "The playbook has no published snapshot")
+		jsonapi.WriteLookupError(c, err, "The playbook has no published snapshot")
 		return
 	}
 	if !snapshotbudget.TryAcquire() {
@@ -246,6 +256,9 @@ func (h *PlaybookHandler) GetPlaybookSnapshotFile(c *gin.Context) {
 	}
 	content, err := h.publishedFile(c.Request.Context(), playbook, upload)
 	switch {
+	case again && errors.Is(err, storage.ErrNotFound):
+		h.writeSnapshotFile(c, false)
+		return
 	case errors.Is(err, storage.ErrNotFound):
 		logger.Warnf("Missing playbook snapshot for playbook %s, key %q", playbook.ID, ansible.PlaybookCaptureKey(playbook.ID, upload.ID))
 		jsonapi.WriteCodedError(c, http.StatusConflict, "playbook-snapshot-missing", "Conflict", "The playbook snapshot is missing. Sync the playbook.")

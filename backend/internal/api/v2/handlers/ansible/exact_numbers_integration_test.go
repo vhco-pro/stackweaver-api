@@ -437,3 +437,45 @@ func TestExactNumbers_NonStorableNumbersAreRefused(t *testing.T) {
 		}
 	})
 }
+
+// An edit that names the variables it started from saves nothing once the inventory has others: variables
+// replaces them all, so it would take away what somebody else added. Without them it replaces as before.
+func TestUpdateInventory_ExpectedVariables(t *testing.T) {
+	w := setupExactNumbers(t)
+	kind := exactKinds[0]
+	const opened = `{"big": 9007199254740993, "ratio": 1.0, "nested": {"ports": [80, 1e400]}}`
+	id, _ := w.createOK(t, kind, opened)
+	var read struct {
+		Data struct {
+			Attributes struct{ Variables json.RawMessage }
+		}
+	}
+	code, body := w.call(t, http.MethodGet, kind.path(id), "")
+	if err := json.Unmarshal(body, &read); err != nil || code != http.StatusOK {
+		t.Fatalf("reading the inventory = %d, %v", code, err)
+	}
+	seen := string(read.Data.Attributes.Variables)
+	patch := func(expected, variables string) int {
+		code, _ := w.call(t, http.MethodPatch, kind.path(id), patchBody(kind, id, `"variables": `+variables+expected))
+		return code
+	}
+	if code := patch(`, "expected-variables": `+seen, `{"added": "by another"}`); code != http.StatusOK {
+		t.Fatalf("an edit of the variables the inventory has = %d, want 200", code)
+	}
+	before := w.stored(t, kind, id)
+	code, body = w.call(t, http.MethodPatch, kind.path(id), patchBody(kind, id, `"description": "late", "variables": {"mine": 1}, "expected-variables": `+seen))
+	if code != http.StatusConflict || !strings.Contains(string(body), "edit_conflict") {
+		t.Errorf("an edit of variables the inventory no longer has = %d %s, want 409 edit_conflict", code, body)
+	}
+	if after := w.stored(t, kind, id); after != before {
+		t.Errorf("the refused edit changed the row: %+v -> %+v", before, after)
+	}
+	for _, expected := range []string{"", `, "expected-variables": null`} {
+		if code := patch(expected, `{}`); code != http.StatusOK {
+			t.Errorf("an edit with %q = %d, want 200", expected, code)
+		}
+	}
+	if code := patch(`, "expected-variables": {}`, `{"first": 1}`); code != http.StatusOK {
+		t.Errorf("an edit of an inventory without variables = %d, want 200", code)
+	}
+}

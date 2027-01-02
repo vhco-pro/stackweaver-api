@@ -72,7 +72,7 @@ func (h *LaunchPoolsHandler) ForInventory(c *gin.Context) {
 	}
 	inventory, err := repository.NewAnsibleInventoryRepository(h.db.WithContext(c.Request.Context())).GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Inventory not found")
+		jsonapi.WriteLookupError(c, err, "Inventory not found")
 		return
 	}
 	projectID, err := adHocLaunchProject(repository.NewProjectRepository(h.db.WithContext(c.Request.Context())), inventory)
@@ -116,7 +116,7 @@ func (h *LaunchPoolsHandler) answer(c *gin.Context, projectID uuid.UUID, missing
 	}
 	var project models.Project
 	if err := db.Preload("Organization").First(&project, "id = ?", projectID).Error; err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Project not found")
+		jsonapi.WriteLookupError(c, err, "Project not found")
 		return
 	}
 	allowed := false

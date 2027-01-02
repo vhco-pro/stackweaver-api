@@ -30,6 +30,11 @@ const abandonedAfter = 24 * time.Hour
 // batch bounds how many entries or objects one query handles.
 const batch = 200
 
+const (
+	deleteTimeout = 10 * time.Second
+	maxTimeouts   = 3
+)
+
 // Janitor sweeps the caches.
 type Janitor struct {
 	DB    *gorm.DB
@@ -144,28 +149,33 @@ func (j *Janitor) sweepEntries(ctx context.Context) error {
 			j.DeploymentQuota, j.DeploymentQuota, j.DefaultLimit).Error; err != nil {
 			return fmt.Errorf("selecting cache entries for eviction: %w", err)
 		}
-		var errs []error
+		var failures deleteFailures
 		failed := make(map[uuid.UUID]bool)
 		var entries []candidate
 		for {
 			if err := tx.Raw(fmt.Sprintf("FETCH FORWARD %d FROM cache_evictions", batch)).Scan(&entries).Error; err != nil {
-				return errors.Join(append(errs, fmt.Errorf("reading cache eviction candidates: %w", err))...)
+				return errors.Join(failures.err("entries"), fmt.Errorf("reading cache eviction candidates: %w", err))
 			}
 			for _, entry := range entries {
-				group := entry.OrganizationID
-				if !entry.HasPool {
-					group = uuid.Nil
-				}
-				if failed[group] {
+				if entry.HasPool && failed[entry.OrganizationID] {
 					continue
 				}
-				if err := j.remove(ctx, &entry.CacheEntry); err != nil {
-					errs = append(errs, err)
-					failed[group] = true
+				if err := ctx.Err(); err != nil {
+					return errors.Join(failures.err("entries"), err)
+				}
+				err := j.remove(ctx, &entry.CacheEntry)
+				if err != nil {
+					// Only quota eviction has to keep least recently used order.
+					if entry.HasPool {
+						failed[entry.OrganizationID] = true
+					}
+				}
+				if failures.record(err) {
+					return failures.err("entries")
 				}
 			}
 			if len(entries) < batch {
-				return errors.Join(errs...)
+				return failures.err("entries")
 			}
 		}
 	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
@@ -187,21 +197,54 @@ func (j *Janitor) removeAbandoned(ctx context.Context) error {
 			old = append(old, o.Key)
 		}
 	}
+	var failures deleteFailures
 	for keys := range slices.Chunk(old, batch) {
 		named, err := namedObjects(j.DB.WithContext(ctx), keys)
 		if err != nil {
-			return err
+			return errors.Join(failures.err("objects"), err)
 		}
 		for _, key := range keys {
 			if named[key] {
 				continue
 			}
-			if err := j.removeUnnamed(ctx, key); err != nil {
-				return err
+			if err := ctx.Err(); err != nil {
+				return errors.Join(failures.err("objects"), err)
+			}
+			if failures.record(j.removeUnnamed(ctx, key)) {
+				return failures.err("objects")
 			}
 		}
 	}
-	return nil
+	return failures.err("objects")
+}
+
+// deleteFailures keeps the warning bounded and leaves the rest for the next sweep
+// when consecutive removals time out.
+type deleteFailures struct {
+	count, timeouts int
+	first           error
+}
+
+func (f *deleteFailures) record(err error) bool {
+	if err != nil {
+		f.count++
+		if f.first == nil {
+			f.first = err
+		}
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		f.timeouts = 0
+		return false
+	}
+	f.timeouts++
+	return f.timeouts >= maxTimeouts
+}
+
+func (f *deleteFailures) err(kind string) error {
+	if f.first == nil {
+		return nil
+	}
+	return fmt.Errorf("removing %d cache %s, first error: %w", f.count, kind, f.first)
 }
 
 // namedObjects returns which of keys an entry names.
@@ -229,7 +272,7 @@ func (j *Janitor) removeUnnamed(ctx context.Context, key string) error {
 		if err != nil || named[key] {
 			return err
 		}
-		if err := j.Store.Delete(ctx, key); err != nil && !errors.Is(err, storage.ErrNotFound) {
+		if err := j.deleteObject(ctx, key); err != nil {
 			return fmt.Errorf("deleting the abandoned cache object %s: %w", key, err)
 		}
 		logger.Infof("Cache janitor: removed the abandoned object %s", key)
@@ -249,7 +292,7 @@ func (j *Janitor) remove(ctx context.Context, e *models.CacheEntry) error {
 			// A sweep already removed it. A refill can now own the same object key.
 			return nil
 		}
-		if err := j.Store.Delete(ctx, e.ObjectKey()); err != nil && !errors.Is(err, storage.ErrNotFound) {
+		if err := j.deleteObject(ctx, e.ObjectKey()); err != nil {
 			return fmt.Errorf("deleting the cache object %s: %w", e.SHA256, err)
 		}
 		removed = true
@@ -262,6 +305,16 @@ func (j *Janitor) remove(ctx context.Context, e *models.CacheEntry) error {
 		logger.Infof("Cache janitor: removed %s %s %s of organization %s (%d bytes)", e.Kind, e.Name, e.Version, e.OrganizationID, e.SizeBytes)
 	}
 	return nil
+}
+
+func (j *Janitor) deleteObject(ctx context.Context, key string) error {
+	ctx, cancel := context.WithTimeout(ctx, deleteTimeout)
+	defer cancel()
+	err := j.Store.Delete(ctx, key)
+	if errors.Is(err, storage.ErrNotFound) {
+		return nil
+	}
+	return err
 }
 
 // Start sweeps every interval until ctx ends, the first sweep a minute after start.

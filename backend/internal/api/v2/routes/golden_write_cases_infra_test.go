@@ -977,7 +977,10 @@ func init() {
 					}
 				}
 				return w.jsonRequest(t, http.MethodPatch, orgPath+"/registry/modules/relink/aws",
-					document("registry-modules", map[string]any{"vcs_connection_id": conn.ID, "vcs_repository": "infra/modules"}))
+					document("registry-modules", map[string]any{
+						"vcs_connection_id": conn.ID, "vcs_repository": "infra/modules",
+						"description": "Relinked by the golden write harness", "auto_publish_tags": true,
+					}))
 			},
 		},
 		writeCase{

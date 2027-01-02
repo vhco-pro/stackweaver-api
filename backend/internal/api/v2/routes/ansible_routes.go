@@ -133,7 +133,7 @@ func SetupAnsibleRoutes(
 	cryptoService *crypto.Keyring,
 	vcsRegistry *vcs.ProviderRegistry,
 	vcsConnectionRepo *repository.VCSConnectionRepository,
-	inventoryDeletes *keyqueue.Queue,
+	queues KeyQueues,
 ) *AnsibleRouteServices {
 	// Initialize Ansible Services
 	credentialService := ansible.NewCredentialServiceWithKeyring(credentialRepo, cryptoService)
@@ -264,7 +264,12 @@ func SetupAnsibleRoutes(
 	// Initialize new handlers
 	inventorySourceHandler := ansibleHandlers.NewInventorySourceHandler(inventorySourceService, inventoryService, authService, rbacService, workItems)
 	inventorySourceHandler.SetLevelRefs(levelrefs.New(db))
-	inventoryHandler.SetDeleteQueue(inventoryDeletes)
+	inventoryHandler.SetDeleteQueue(queues.InventoryDeletes)
+	for _, h := range []interface{ SetInventoryQueue(*keyqueue.Queue) }{
+		inventoryHandler, hostHandler, groupHandler, jobHandler, adHocHandler, inventorySourceHandler,
+	} {
+		h.SetInventoryQueue(queues.Inventories)
+	}
 	inventoryHandler.SetLevelRefs(levelrefs.New(db))
 	playbookHandler.SetLevelRefs(levelrefs.New(db))
 	// The snapshot-file route reads published snapshots from the repository's object storage.

@@ -189,13 +189,14 @@ func (d *Dispatcher) startComparisonEffect(ctx context.Context, tx *gorm.DB, sou
 			// for a confirmation does not do that, so it is not the commit's own run.
 			runs = runs.Where("runs.created_by IS NULL OR runs.auto_apply")
 		}
-		var existing string
+		// Only the newest run counts: a branch that went back to an earlier commit runs it again.
+		var newest struct{ ID, CommitHash string }
 		err := runs.Joins("JOIN configuration_versions cv ON cv.id = runs.configuration_version_id").
-			Where("runs.workspace_id = ? AND cv.commit_hash = ? AND cv.source = 'tfe-vcs' AND NOT cv.speculative AND cv.vcs_link_generation = ?",
-				value.ID, row.HeadCommit, value.VCSLinkGeneration).
-			Order("runs.created_at DESC").Limit(1).Pluck("runs.id", &existing).Error
-		if err != nil || existing != "" {
-			return models.VCSComparisonEffectExisting, existing, err
+			Where("runs.workspace_id = ? AND cv.commit_hash <> '' AND cv.source = 'tfe-vcs' AND NOT cv.speculative AND cv.vcs_link_generation = ?",
+				value.ID, value.VCSLinkGeneration).
+			Order("runs.created_at DESC").Limit(1).Select("runs.id, cv.commit_hash").Scan(&newest).Error
+		if err != nil || newest.CommitHash == row.HeadCommit {
+			return models.VCSComparisonEffectExisting, newest.ID, err
 		}
 		dispatch := *d
 		dispatch.Runs = repository.NewRunRepository(tx)
@@ -241,11 +242,12 @@ func comparisonSync(item *models.WorkItem, err error) (string, string, error) {
 func (d *Dispatcher) launchComparisonTemplate(ctx context.Context, tx *gorm.DB, source *repository.ComparisonEffectSource,
 	playbook *models.AnsiblePlaybook, template *models.AnsibleJobTemplate, commit string,
 ) (string, string, error) {
-	var existing string
-	err := tx.Model(&models.AnsibleJob{}).Where("template_id = ? AND push_ref = ? AND push_commit = ?", template.ID, source.Branch, commit).
-		Order("created_at").Limit(1).Pluck("id", &existing).Error
-	if err != nil || existing != "" {
-		return models.VCSComparisonEffectExisting, existing, err
+	// Only the newest launch counts: a branch that went back to an earlier commit launches it again.
+	var newest struct{ ID, PushCommit string }
+	err := tx.Model(&models.AnsibleJob{}).Where("template_id = ? AND push_ref = ? AND push_commit <> ''", template.ID, source.Branch).
+		Order("created_at DESC").Limit(1).Select("id, push_commit").Scan(&newest).Error
+	if err != nil || newest.PushCommit == commit {
+		return models.VCSComparisonEffectExisting, newest.ID, err
 	}
 	var capture models.VCSComparisonEffect
 	err = tx.Take(&capture, "comparison_id = ? AND resource_type = ? AND resource_id = ?", source.ComparisonID, comparisonPlaybook, playbook.ID.String()).Error

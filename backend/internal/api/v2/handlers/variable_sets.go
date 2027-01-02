@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -183,18 +184,35 @@ func (h *VariableSetHandlerV2) varsetForCaller(c *gin.Context, level string) (*m
 		jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "Invalid variable set ID")
 		return nil, nil, false
 	}
+	var variableSet *models.VariableSet
 	var orgID uuid.UUID
 	if name := c.Param("name"); name != "" {
-		org, err := h.orgRepo.GetByName(name)
-		if err != nil {
-			jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		org, orgErr := h.orgRepo.GetByName(name)
+		if orgErr != nil {
+			jsonapi.WriteLookupError(c, orgErr, "Organization not found")
 			return nil, nil, false
 		}
 		orgID = org.ID
+		variableSet, err = h.variableSetRepo.GetInOrganization(c.Request.Context(), id, org.ID)
+	} else {
+		variableSet, err = h.variableSetRepo.GetByID(id)
 	}
-	variableSet, err := h.variableSetRepo.GetByID(id)
-	if err != nil || (orgID != uuid.Nil && variableSet.OrganizationID != orgID) {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Variable set not found")
+	if err != nil {
+		if !jsonapi.LookupNamesNoRecord(err) {
+			// Only a caller who reaches the set is told that it could not be read.
+			row, rowErr := h.variableSetRepo.GetOwnRow(c.Request.Context(), id)
+			if rowErr == nil && orgID != uuid.Nil && row.OrganizationID != orgID {
+				rowErr = gorm.ErrRecordNotFound
+			}
+			if rowErr != nil {
+				jsonapi.WriteLookupError(c, rowErr, "Variable set not found")
+				return nil, nil, false
+			}
+			if !h.authorizeVarset(c, user.ID, row, level) {
+				return nil, nil, false
+			}
+		}
+		jsonapi.WriteLookupError(c, err, "Variable set not found")
 		return nil, nil, false
 	}
 	if !h.authorizeVarset(c, user.ID, variableSet, level) {
@@ -211,27 +229,31 @@ func (h *VariableSetHandlerV2) authorizeOwner(c *gin.Context, userID uuid.UUID, 
 		return h.authorizeVarset(c, userID, &models.VariableSet{OrganizationID: org.ID}, "write")
 	}
 	ctx := c.Request.Context()
-	project, err := h.projectRepo.GetByID(*projectID)
-	if err == nil && project.OrganizationID == org.ID {
-		allowed, err := h.rbacService.CheckVariableSetPermission(ctx, userID, &models.VariableSet{OrganizationID: org.ID, ProjectID: projectID}, "write")
-		if err == nil && allowed {
-			return true
-		}
-		var readable []models.Project
-		if err == nil {
-			readable, err = h.rbacService.ReadableProjects(ctx, userID, org.ID, []models.Project{*project})
-		}
-		if err != nil {
-			jsonapi.WriteError(c, http.StatusInternalServerError, "Internal Server Error", "Failed to check permissions")
-			return false
-		}
-		if len(readable) > 0 {
-			jsonapi.WriteError(c, http.StatusForbidden, "Forbidden", "You do not have permission to create variable sets in this project")
-			return false
-		}
+	missing := "Project not found: " + projectID.String()
+	readable, writable, err := h.rbacService.VariableSetOwnerScopes(ctx, userID, org.ID)
+	if err != nil {
+		jsonapi.WriteLookupError(c, err, missing)
+		return false
 	}
-	jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Project not found: "+projectID.String())
-	return false
+	canWrite := writable.HasProject(*projectID)
+	if !canWrite && !readable.HasProject(*projectID) {
+		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", missing)
+		return false
+	}
+	inOrg, err := h.projectRepo.OrganizationScope().WithContext(ctx).ProjectInOrganization(*projectID, org.ID)
+	if err != nil {
+		jsonapi.WriteLookupError(c, err, missing)
+		return false
+	}
+	if !inOrg {
+		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", missing)
+		return false
+	}
+	if !canWrite {
+		jsonapi.WriteError(c, http.StatusForbidden, "Forbidden", "You do not have permission to create variable sets in this project")
+		return false
+	}
+	return true
 }
 
 // hideAttachments removes from the sets of one organization the projects and workspaces the caller may not
@@ -358,6 +380,20 @@ type CreateVariableSetRequestV2 struct {
 	} `json:"data" binding:"required"`
 }
 
+// validVarsetName refuses a name that is blank or longer than its column. The name orders sets of the same
+// priority, so a blank one would change which value a run gets.
+func validVarsetName(c *gin.Context, name string) bool {
+	switch {
+	case strings.TrimSpace(name) == "":
+		jsonapi.WriteAttributeError(c, "Invalid Attribute", "name", "name can't be blank")
+	case utf8.RuneCountInString(name) > 255:
+		jsonapi.WriteAttributeError(c, "Invalid Attribute", "name", "name must be at most 255 characters")
+	default:
+		return true
+	}
+	return false
+}
+
 // UpdateVariableSetRequestV2 uses JSON:API format (TFE-compatible)
 // Reference: https://developer.hashicorp.com/terraform/enterprise/api-docs/variable-sets#update-a-variable-set
 type UpdateVariableSetRequestV2 struct {
@@ -426,17 +462,18 @@ func (h *VariableSetHandlerV2) workspacesToAttach(c *gin.Context, variableSet *m
 			return nil, false
 		}
 		workspace, err := h.workspaceRepo.GetByID(ref.ID)
-		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		missing := errors.Is(err, gorm.ErrRecordNotFound)
+		if err != nil && !missing {
 			jsonapi.WriteError(c, http.StatusInternalServerError, "Internal Server Error", "Failed to load workspace")
 			return nil, false
 		}
 		if variableSet.ProjectID != nil {
 			// One answer for every workspace elsewhere, so it does not tell which ones exist.
-			if err != nil || workspace.ProjectID != *variableSet.ProjectID {
+			if missing || workspace.ProjectID != *variableSet.ProjectID {
 				refuse(http.StatusUnprocessableEntity, "Unprocessable Entity", "Workspace "+ref.ID+" is not in the project that owns this variable set")
 				return nil, false
 			}
-		} else if err != nil || !orgProjects[workspace.ProjectID] {
+		} else if missing || !orgProjects[workspace.ProjectID] {
 			refuse(http.StatusNotFound, "Not Found", "Workspace not found: "+ref.ID)
 			return nil, false
 		}
@@ -497,7 +534,7 @@ func (h *VariableSetHandlerV2) ListVariableSets(c *gin.Context) {
 
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -745,7 +782,7 @@ func (h *VariableSetHandlerV2) CreateVariableSet(c *gin.Context) {
 
 	org, err := h.orgRepo.GetByName(orgName)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 
@@ -762,6 +799,9 @@ func (h *VariableSetHandlerV2) CreateVariableSet(c *gin.Context) {
 	}
 
 	attrs := req.Data.Attributes
+	if !validVarsetName(c, attrs.Name) {
+		return
+	}
 
 	// The parent names the owner: a project of this organization, or the organization itself, which is
 	// also the owner when none is named. An owner that cannot be used is refused, because an
@@ -826,7 +866,7 @@ func (h *VariableSetHandlerV2) CreateVariableSet(c *gin.Context) {
 	// error ignored (`// Ignore errors for now`), so a mid-loop failure returned 201 with
 	// variables/assignments silently dropped and no rollback.
 	var variables []*models.VariableSetVariable
-	directs := false
+	var change varsetChange
 	if len(req.Data.Relationships.Vars.Data) > 0 {
 		seenKeys := make(map[string]int, len(req.Data.Relationships.Vars.Data))
 		for i, varData := range req.Data.Relationships.Vars.Data {
@@ -916,7 +956,8 @@ func (h *VariableSetHandlerV2) CreateVariableSet(c *gin.Context) {
 				return
 			}
 			seenKeys[key] = pos
-			directs = directs || ansible.CheckStoredVariable(category, key, value) != nil
+			change.directs = change.directs || ansible.CheckStoredVariable(category, key, value) != nil
+			change.reaches = change.reaches || reachesAnsible(category)
 
 			variable := &models.VariableSetVariable{
 				Key:         key,
@@ -946,21 +987,13 @@ func (h *VariableSetHandlerV2) CreateVariableSet(c *gin.Context) {
 	}
 
 	// New variables were checked in plaintext, as when adding one to an existing set.
-	if directs {
-		guard, ok := h.guardVarset(c, user.ID, variableSet, variableSet.Global, projectIDs)
-		if !ok {
+	guard := h.guardVarset(c, user.ID)
+	if err := h.variableSetRepo.CreateWithRelations(variableSet, variables, workspaceIDs, projectIDs, func(tx *gorm.DB) error {
+		return guard.holds(tx, variableSet, variableSet.Global, projectIDs, change)
+	}); err != nil {
+		if varsetRefused(c, err, "creating a set with a variable Ansible reads itself or evaluates") {
 			return
 		}
-		if err := guard.holds(h.variableSetRepo.DB().WithContext(c.Request.Context()), variableSet, variableSet.Global, projectIDs, true); err != nil {
-			if errors.Is(err, errVarsetDirects) {
-				refuseVarsetDirection(c, "creating a set with a variable Ansible reads itself or evaluates")
-			} else {
-				jsonapi.WriteError(c, http.StatusInternalServerError, "Internal Server Error", "Failed to check permissions")
-			}
-			return
-		}
-	}
-	if err := h.variableSetRepo.CreateWithRelations(variableSet, variables, workspaceIDs, projectIDs); err != nil {
 		if apierror.ProjectNotFound(c, err) {
 			return
 		}
@@ -1084,6 +1117,9 @@ func (h *VariableSetHandlerV2) UpdateVariableSet(c *gin.Context) {
 	// the set's variables reach every workspace.
 	columns := map[string]any{}
 	if attrs.Name != nil {
+		if *attrs.Name != variableSet.Name && !validVarsetName(c, *attrs.Name) {
+			return
+		}
 		columns["name"] = *attrs.Name
 	}
 	if attrs.Description != nil {
@@ -1146,12 +1182,7 @@ func (h *VariableSetHandlerV2) UpdateVariableSet(c *gin.Context) {
 
 	// Where the set applies, its name and whether it overrides decide what its directing variables
 	// do: the name orders sets of the same priority that hold the same key.
-	var guard *varsetGuard
-	if attrs.Global != nil || attrs.Priority != nil || attrs.Name != nil || projectRefs != nil {
-		if guard, ok = h.guardVarset(c, user.ID, variableSet, attrs.Global != nil && *attrs.Global, projectIDs); !ok {
-			return
-		}
-	}
+	guard := h.guardVarset(c, user.ID)
 
 	// Everything the answer needs is read before the change is stored, so a failure stores nothing.
 	// AUD-129: guard the ignored-error fetch so a missing org row can't nil-deref on org.Name.
@@ -1199,12 +1230,12 @@ func (h *VariableSetHandlerV2) UpdateVariableSet(c *gin.Context) {
 		}
 		if (attrs.Global != nil && *attrs.Global != locked.Global) || (attrs.Priority != nil && *attrs.Priority != locked.Priority) ||
 			(attrs.Name != nil && *attrs.Name != locked.Name) || projectsChange {
-			directs, err := h.varsetDirects(tx, locked.ID)
+			change, err := h.varsetHolds(tx, locked.ID)
 			if err != nil {
 				return nil, err
 			}
 			global := locked.Global || attrs.Global != nil && *attrs.Global
-			if err := guard.holds(tx, locked, global, projectIDs, directs); err != nil {
+			if err := guard.holds(tx, locked, global, projectIDs, change); err != nil {
 				return nil, err
 			}
 		}
@@ -1220,8 +1251,7 @@ func (h *VariableSetHandlerV2) UpdateVariableSet(c *gin.Context) {
 		}
 		return columns, nil
 	})
-	if errors.Is(err, errVarsetDirects) {
-		refuseVarsetDirection(c, "changing where a variable Ansible reads itself or evaluates applies")
+	if varsetRefused(c, err, "changing where a variable Ansible reads itself or evaluates applies") {
 		return
 	}
 	switch {
@@ -1257,26 +1287,22 @@ func (h *VariableSetHandlerV2) UpdateVariableSet(c *gin.Context) {
 // Reference: https://developer.hashicorp.com/terraform/enterprise/api-docs/variable-sets#delete-a-variable-set
 func (h *VariableSetHandlerV2) DeleteVariableSet(c *gin.Context) {
 	variableSetID := c.Param("id")
-	user, variableSet, ok := h.varsetForCaller(c, "write")
+	user, _, ok := h.varsetForCaller(c, "write")
 	if !ok {
 		return
 	}
-	guard, ok := h.guardVarset(c, user.ID, variableSet, false, nil)
-	if !ok {
-		return
-	}
+	guard := h.guardVarset(c, user.ID)
 	err := h.variableSetRepo.Locked(c.Request.Context(), variableSetID, func(tx *gorm.DB, locked *models.VariableSet) error {
-		directs, err := h.varsetDirects(tx, locked.ID)
+		change, err := h.varsetHolds(tx, locked.ID)
 		if err != nil {
 			return err
 		}
-		if err := guard.holds(tx, locked, locked.Global, nil, directs); err != nil {
+		if err := guard.holds(tx, locked, locked.Global, nil, change); err != nil {
 			return err
 		}
 		return repository.NewVariableSetRepository(tx).Delete(variableSetID)
 	})
-	if errors.Is(err, errVarsetDirects) {
-		refuseVarsetDirection(c, "deleting a set with a variable Ansible reads itself or evaluates")
+	if varsetRefused(c, err, "deleting a set with a variable Ansible reads itself or evaluates") {
 		return
 	}
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -1402,10 +1428,7 @@ func (h *VariableSetHandlerV2) AssignProject(c *gin.Context) {
 	if !ok {
 		return
 	}
-	guard, ok := h.guardVarset(c, user.ID, variableSet, false, ids)
-	if !ok {
-		return
-	}
+	guard := h.guardVarset(c, user.ID)
 	err := h.variableSetRepo.Locked(c.Request.Context(), variableSetID, func(tx *gorm.DB, locked *models.VariableSet) error {
 		// A link that already exists is no change of where the set applies.
 		changes, err := varsetProjectsChange(tx, locked.ID, ids, nil, nil)
@@ -1413,18 +1436,17 @@ func (h *VariableSetHandlerV2) AssignProject(c *gin.Context) {
 			return err
 		}
 		if changes {
-			directs, err := h.varsetDirects(tx, locked.ID)
+			change, err := h.varsetHolds(tx, locked.ID)
 			if err != nil {
 				return err
 			}
-			if err := guard.holds(tx, locked, locked.Global, ids, directs); err != nil {
+			if err := guard.holds(tx, locked, locked.Global, ids, change); err != nil {
 				return err
 			}
 		}
 		return repository.NewVariableSetRepository(tx).AddProjects(variableSetID, ids)
 	})
-	if errors.Is(err, errVarsetDirects) {
-		refuseVarsetDirection(c, "applying a set with a variable Ansible reads itself or evaluates to a project")
+	if varsetRefused(c, err, "applying a set with a variable Ansible reads itself or evaluates to a project") {
 		return
 	}
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -1445,7 +1467,7 @@ func (h *VariableSetHandlerV2) AssignProject(c *gin.Context) {
 func (h *VariableSetHandlerV2) UnassignProject(c *gin.Context) {
 	variableSetID := c.Param("id")
 
-	user, variableSet, ok := h.varsetForCaller(c, "write")
+	user, _, ok := h.varsetForCaller(c, "write")
 	if !ok {
 		return
 	}
@@ -1478,10 +1500,7 @@ func (h *VariableSetHandlerV2) UnassignProject(c *gin.Context) {
 		ids[i] = id
 	}
 	// The set stops applying there, which changes where those projects' credentials go as well.
-	guard, ok := h.guardVarset(c, user.ID, variableSet, false, nil)
-	if !ok {
-		return
-	}
+	guard := h.guardVarset(c, user.ID)
 	err := h.variableSetRepo.Locked(c.Request.Context(), variableSetID, func(tx *gorm.DB, locked *models.VariableSet) error {
 		// A link that is not there is no change of where the set applies.
 		changes, err := varsetProjectsChange(tx, locked.ID, nil, ids, nil)
@@ -1489,18 +1508,17 @@ func (h *VariableSetHandlerV2) UnassignProject(c *gin.Context) {
 			return err
 		}
 		if changes {
-			directs, err := h.varsetDirects(tx, locked.ID)
+			change, err := h.varsetHolds(tx, locked.ID)
 			if err != nil {
 				return err
 			}
-			if err := guard.holds(tx, locked, locked.Global, nil, directs); err != nil {
+			if err := guard.holds(tx, locked, locked.Global, nil, change); err != nil {
 				return err
 			}
 		}
 		return repository.NewVariableSetRepository(tx).RemoveProjects(variableSetID, ids)
 	})
-	if errors.Is(err, errVarsetDirects) {
-		refuseVarsetDirection(c, "removing a set with a variable Ansible reads itself or evaluates from a project")
+	if varsetRefused(c, err, "removing a set with a variable Ansible reads itself or evaluates from a project") {
 		return
 	}
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -1534,7 +1552,7 @@ func (h *VariableSetHandlerV2) ListVariableSetsByJobTemplate(c *gin.Context) {
 	// Verify job template exists and get its project
 	template, err := h.jobTemplateRepo.GetByID(jobTemplateID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Job template not found")
+		jsonapi.WriteLookupError(c, err, "Job template not found")
 		return
 	}
 
@@ -1551,7 +1569,7 @@ func (h *VariableSetHandlerV2) ListVariableSetsByJobTemplate(c *gin.Context) {
 
 	// Reading a job template's variable sets requires varset read in its project (AUD-101).
 	if proj, perr := h.projectRepo.GetByID(template.ProjectID); perr != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Project not found")
+		jsonapi.WriteLookupError(c, perr, "Project not found")
 		return
 	} else if !h.authorizeVarset(c, user.ID, &models.VariableSet{OrganizationID: proj.OrganizationID, ProjectID: &template.ProjectID}, "read") {
 		return
@@ -1688,7 +1706,7 @@ func (h *VariableSetHandlerV2) GetVariableSetVariable(c *gin.Context) {
 
 	variable, err := h.variableSetVariableRepo.GetByID(variableID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Variable not found")
+		jsonapi.WriteLookupError(c, err, "Variable not found")
 		return
 	}
 	if variable.VariableSetID != variableSetID {
@@ -1748,15 +1766,13 @@ func (h *VariableSetHandlerV2) CreateVariableSetVariable(c *gin.Context) {
 		return
 	}
 
-	// A variable that directs nothing needs no permission read: the lock below still orders it
-	// against a write that changes where the set applies.
 	directs := ansible.CheckStoredVariable(category, attrs.Key, attrs.Value)
-	var guard *varsetGuard
+	change := varsetChange{directs: directs != nil, reaches: reachesAnsible(category)}
+	directing := "" // what it directs, for the refusal
 	if directs != nil {
-		if guard, ok = h.guardVarset(c, user.ID, variableSet, false, nil); !ok {
-			return
-		}
+		directing = directs.Error()
 	}
+	guard := h.guardVarset(c, user.ID)
 
 	variable := &models.VariableSetVariable{
 		VariableSetID: variableSetID,
@@ -1774,13 +1790,12 @@ func (h *VariableSetHandlerV2) CreateVariableSetVariable(c *gin.Context) {
 	}
 
 	err := h.variableSetRepo.Locked(c.Request.Context(), variableSetID, func(tx *gorm.DB, locked *models.VariableSet) error {
-		if err := guard.holds(tx, locked, locked.Global, nil, directs != nil); err != nil {
+		if err := guard.holds(tx, locked, locked.Global, nil, change); err != nil {
 			return err
 		}
 		return repository.NewVariableSetVariableRepository(tx).Create(variable)
 	})
-	if errors.Is(err, errVarsetDirects) {
-		refuseVarsetDirection(c, directs.Error())
+	if varsetRefused(c, err, directing) {
 		return
 	}
 	// The set was deleted after it was read for this request.
@@ -1834,7 +1849,7 @@ func (h *VariableSetHandlerV2) UpdateVariableSetVariable(c *gin.Context) {
 
 	variable, err := h.variableSetVariableRepo.GetByID(variableID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Variable not found")
+		jsonapi.WriteLookupError(c, err, "Variable not found")
 		return
 	}
 
@@ -1874,13 +1889,8 @@ func (h *VariableSetHandlerV2) UpdateVariableSetVariable(c *gin.Context) {
 	}
 
 	// A new key, value or category may make the variable one that directs credentials, or stop it
-	// being one. The locked row says which, so whether the caller may do that is settled first.
-	var guard *varsetGuard
-	if attrs.Key != nil || newValue != nil || attrs.Category != nil {
-		if guard, ok = h.guardVarset(c, user.ID, variableSet, false, nil); !ok {
-			return
-		}
-	}
+	// being one. The locked row says which.
+	guard := h.guardVarset(c, user.ID)
 
 	// The variable is written under its row lock with only the named columns, and the value's
 	// encryption follows the locked row, so an edit never puts back a value another edit rotated or
@@ -1889,10 +1899,8 @@ func (h *VariableSetHandlerV2) UpdateVariableSetVariable(c *gin.Context) {
 	err = h.variableSetRepo.Locked(c.Request.Context(), variableSetID, func(setTx *gorm.DB, lockedSet *models.VariableSet) (err error) {
 		updated, err = repository.NewVariableSetVariableRepository(setTx).UpdateLocked(c.Request.Context(), variableID, func(_ *gorm.DB, locked *models.VariableSetVariable) (map[string]any, error) {
 			columns := map[string]any{}
-			if h.varsetVariableChanges(locked, attrs.Key, newValue, attrs.Category) {
-				if err := guard.holds(setTx, lockedSet, lockedSet.Global, nil, true); err != nil {
-					return nil, err
-				}
+			if err := guard.holds(setTx, lockedSet, lockedSet.Global, nil, h.varsetVariableChanges(locked, attrs.Key, newValue, attrs.Category)); err != nil {
+				return nil, err
 			}
 			if attrs.Key != nil {
 				columns["key"] = *attrs.Key
@@ -1957,8 +1965,7 @@ func (h *VariableSetHandlerV2) UpdateVariableSetVariable(c *gin.Context) {
 		return err
 	})
 	switch {
-	case errors.Is(err, errVarsetDirects):
-		refuseVarsetDirection(c, "changing a variable Ansible reads itself or evaluates")
+	case varsetRefused(c, err, "changing a variable Ansible reads itself or evaluates"):
 		return
 	case errors.Is(err, errSensitiveNeedsValue):
 		jsonapi.WriteError(c, http.StatusUnprocessableEntity, "Unprocessable Entity", varsvc.SensitiveNeedsNewValue)
@@ -2012,14 +2019,14 @@ func (h *VariableSetHandlerV2) DeleteVariableSetVariable(c *gin.Context) {
 		jsonapi.WriteError(c, http.StatusBadRequest, "Bad Request", "Invalid variable ID")
 		return
 	}
-	user, variableSet, ok := h.varsetForCaller(c, "write")
+	user, _, ok := h.varsetForCaller(c, "write")
 	if !ok {
 		return
 	}
 
 	variable, err := h.variableSetVariableRepo.GetByID(variableID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Variable not found")
+		jsonapi.WriteLookupError(c, err, "Variable not found")
 		return
 	}
 
@@ -2030,23 +2037,19 @@ func (h *VariableSetHandlerV2) DeleteVariableSetVariable(c *gin.Context) {
 
 	// Removing a variable Ansible connects by sends credentials somewhere else too. The row is
 	// judged as it is under the set's lock.
-	guard, ok := h.guardVarset(c, user.ID, variableSet, false, nil)
-	if !ok {
-		return
-	}
+	guard := h.guardVarset(c, user.ID)
 	err = h.variableSetRepo.Locked(c.Request.Context(), variableSetID, func(tx *gorm.DB, locked *models.VariableSet) error {
 		var stored models.VariableSetVariable
 		if err := tx.First(&stored, "id = ? AND variable_set_id = ?", variableID, variableSetID).Error; err != nil {
 			return err
 		}
-		if err := guard.holds(tx, locked, locked.Global, nil, h.varsetVariableDirects(&stored)); err != nil {
+		if err := guard.holds(tx, locked, locked.Global, nil, varsetChange{h.varsetVariableDirects(&stored), reachesAnsible(stored.Category)}); err != nil {
 			return err
 		}
 		return repository.NewVariableSetVariableRepository(tx).Delete(variableID)
 	})
 	switch {
-	case errors.Is(err, errVarsetDirects):
-		refuseVarsetDirection(c, "deleting a variable Ansible reads itself or evaluates")
+	case varsetRefused(c, err, "deleting a variable Ansible reads itself or evaluates"):
 		return
 	case errors.Is(err, gorm.ErrRecordNotFound):
 		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Variable not found")

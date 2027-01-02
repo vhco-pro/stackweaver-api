@@ -83,6 +83,9 @@ type OrgResolver interface {
 	// or via a team). It is the membership boundary user-bound tokens and
 	// JWT identities are held to.
 	UserInOrg(userID, orgID uuid.UUID) (bool, error)
+	// CallerInOrg is UserInOrg for the signed-in caller of the request ctx belongs to. It shares the
+	// lookup with the handler's permission checks where the request has a memo (RBACLookupMemo).
+	CallerInOrg(ctx context.Context, userID, orgID uuid.UUID) (bool, error)
 
 	// OrgDisallowsUserTokens reports whether the org has user_tokens_enabled
 	// set to false (tfe_organization): user-bound api-keys are then denied
@@ -152,8 +155,7 @@ type routeEntry struct {
 	record teamRecord
 }
 
-// OrgResolutionWall enforces tenant isolation for programmatic (api-key)
-// tokens. It runs after AuthMiddleware on the /api/v2 group.
+// OrgResolutionWall enforces tenant isolation. It runs after AuthMiddleware on the /api/v2 group.
 //
 // For every api-key request it resolves the request's target organization
 // (org-by-name for org-in-URL routes, or a resource load for resource-id
@@ -164,16 +166,19 @@ type routeEntry struct {
 //
 // Routes are matched against a fail-closed registry: any api-key request to
 // a route that is not classified is denied, so a newly added route cannot
-// silently bypass the wall. JWT / session identities (no token_kind in
-// context) pass straight through - the wall never widens or narrows their
-// access; existing per-handler authorization continues to apply to them.
+// silently bypass the wall.
+//
+// A browser session (no token_kind in context) is judged only on the routes under a named
+// organization, where it must belong to the organization (admitSession). On every other route, and
+// for what a member may do, the handlers' own authorization applies.
 func OrgResolutionWall(resolver OrgResolver) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		kindVal, isToken := c.Get("token_kind")
 		if !isToken {
-			// Not an api-key request (JWT, session, query-token, or
-			// unauthenticated log-read). Out of scope for the token wall.
-			c.Next()
+			// Not an api-key request: a browser session or a log-read token.
+			if admitSession(c, resolver) {
+				c.Next()
+			}
 			return
 		}
 		kind, _ := kindVal.(string)
@@ -253,6 +258,61 @@ func OrgResolutionWall(resolver OrgResolver) gin.HandlerFunc {
 		}
 		c.Next()
 	}
+}
+
+// organizationRoute is the route of a named organization, and the prefix of every route under it.
+const organizationRoute = "/api/v2/organizations/:name"
+
+// organizationNotFound is the handlers' detail for an organization that does not exist.
+const organizationNotFound = "Organization not found"
+
+// admitSession decides a browser session's request to a route under a named organization. Someone who
+// does not belong to the organization gets the answer for a name that does not exist, whatever the route
+// and the request body, and after the same lookups. A member passes, and the handler decides what they
+// may do. It answers a refusal and returns false.
+//
+// A platform administrator has no exception here: what they may do in an organization they do not belong
+// to is under /api/v2/admin.
+func admitSession(c *gin.Context, resolver OrgResolver) bool {
+	if route := c.FullPath(); route != organizationRoute && !strings.HasPrefix(route, organizationRoute+"/") {
+		return true
+	}
+	return AdmitSession(c, resolver, c.Param("name"))
+}
+
+// AdmitSession is admitSession for a route outside /api/v2/organizations that takes the organization's
+// name itself, such as a registry route with a namespace. A request with an API key passes: it is the
+// wall's, or AuthorizeBodyResolvedOrg's, to decide. It answers a refusal and returns false.
+func AdmitSession(c *gin.Context, resolver OrgResolver, name string) bool {
+	if _, isToken := c.Get("token_kind"); isToken {
+		return true
+	}
+	if resolver == nil {
+		logger.Warnf("org-wall: no resolver wired for %s %s - denying session access", c.Request.Method, c.FullPath())
+		denyWall(c, http.StatusServiceUnavailable, lookupFailedDetail)
+		return false
+	}
+	userVal, _ := c.Get("user_id")
+	userID, _ := userVal.(uuid.UUID)
+	orgID, err := resolver.ByOrgName(name)
+	if err != nil && !jsonapi.LookupNamesNoRecord(err) {
+		denyUnresolved(c, err)
+		return false
+	}
+	// A name that does not exist leaves orgID empty, and nobody belongs to that: the lookup is made all
+	// the same, so that the two refusals take the same time.
+	member, memberErr := resolver.CallerInOrg(c.Request.Context(), userID, orgID)
+	if memberErr != nil {
+		logger.Errorf("org-wall: looking up the caller's membership on %s %s: %s", c.Request.Method, c.FullPath(), failure.Class(memberErr))
+		denyWall(c, http.StatusServiceUnavailable, lookupFailedDetail)
+		return false
+	}
+	if err != nil || !member {
+		logger.Warnf("org-wall: session (user %s) is in no organization of the name asked for on %s %s", userID, c.Request.Method, c.FullPath())
+		denyWall(c, http.StatusNotFound, organizationNotFound)
+		return false
+	}
+	return true
 }
 
 const scopeDenied = "this token's scope does not permit this action"

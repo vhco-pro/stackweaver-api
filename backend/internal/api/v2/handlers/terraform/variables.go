@@ -201,7 +201,7 @@ func (h *VariableHandlerV2) ListByWorkspace(c *gin.Context) {
 	// Verify workspace exists and get project ID
 	workspace, err := h.workspaceRepo.GetByID(workspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 
@@ -312,7 +312,7 @@ func (h *VariableHandlerV2) Get(c *gin.Context) {
 
 	workspace, err := h.workspaceRepo.GetByID(workspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 
@@ -329,7 +329,7 @@ func (h *VariableHandlerV2) Get(c *gin.Context) {
 
 	variable, err := h.variableRepo.GetByID(variableID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Variable not found")
+		jsonapi.WriteLookupError(c, err, "Variable not found")
 		return
 	}
 	if variable.WorkspaceID != workspaceID {
@@ -352,7 +352,7 @@ func (h *VariableHandlerV2) Create(c *gin.Context) {
 	// Verify workspace exists and get project ID
 	workspace, err := h.workspaceRepo.GetByID(workspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 
@@ -473,7 +473,7 @@ func (h *VariableHandlerV2) Update(c *gin.Context) {
 	// Get workspace for permission check
 	workspace, err := h.workspaceRepo.GetByID(workspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 
@@ -496,7 +496,7 @@ func (h *VariableHandlerV2) Update(c *gin.Context) {
 
 	variable, err := h.variableRepo.GetByID(variableID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Variable not found")
+		jsonapi.WriteLookupError(c, err, "Variable not found")
 		return
 	}
 
@@ -667,7 +667,7 @@ func (h *VariableHandlerV2) Delete(c *gin.Context) {
 	// Get workspace for permission check
 	workspace, err := h.workspaceRepo.GetByID(workspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 
@@ -690,7 +690,7 @@ func (h *VariableHandlerV2) Delete(c *gin.Context) {
 
 	variable, err := h.variableRepo.GetByID(variableID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Variable not found")
+		jsonapi.WriteLookupError(c, err, "Variable not found")
 		return
 	}
 
@@ -721,7 +721,7 @@ func (h *VariableHandlerV2) GetPlatformVariableKeys(c *gin.Context) {
 	// Verify workspace exists
 	workspace, err := h.workspaceRepo.GetByID(workspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 

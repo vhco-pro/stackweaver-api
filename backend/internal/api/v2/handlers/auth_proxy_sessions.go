@@ -70,23 +70,9 @@ func (p *AuthProxy) CreateSession(c *gin.Context) {
 		return
 	}
 
-	// Round 25 Wave 8 (item 3 / F-sec-8): timing parity. The unknown-
-	// user branch (404 → shouldFakeUnknownUser) makes a SECOND
-	// upstream call to `/v2/settings/login` to read
-	// `ignoreUnknownUsernames`. The known-user (200) branch makes
-	// only ONE call. Without balancing, paired-request medians
-	// diverge at the network-RTT scale - observable as a username-
-	// enumeration timing oracle. Issue the same `/v2/settings/login`
-	// call sequentially on the known-user path so both branches
-	// take ≈ 2 RTT. The result is discarded; the only purpose is
-	// to balance work. Only fires on the success path because the
-	// failure paths (transport error, 5xx) already short-circuit
-	// before any decoy logic.
-	if statusCode == http.StatusOK || statusCode == http.StatusCreated {
-		ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
-		_, _, _ = p.proxyJSON(ctx, http.MethodGet, "/v2/settings/login", nil)
-		cancel()
-	}
+	// Both outcomes of a login name check make one more call to Zitadel, so that the answer takes as
+	// long for a name that exists as for one that does not: an accepted check reads the session
+	// (storeSessionFromResponse), a refused one the login settings (shouldFakeUnknownUser).
 
 	// F-sec-7: anti-enumeration. When the org's login policy has
 	// `ignoreUnknownUsernames: true` AND the request is a loginName

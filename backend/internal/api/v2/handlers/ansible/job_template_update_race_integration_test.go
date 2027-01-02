@@ -79,11 +79,18 @@ func TestJobTemplateUpdate_KeepsAConcurrentRetention(t *testing.T) {
 	if err := f.db.First(&project, "id = ?", f.projectID).Error; err != nil {
 		t.Fatal(err)
 	}
-	if _, err := repository.NewAnsibleJobRepository(f.db).CleanupExpiredJobs(project.OrganizationID, 90); err != nil {
-		t.Fatalf("CleanupExpiredJobs: %v", err)
+	const retentionDays = 90
+	f.exec(t, "UPDATE organizations SET ansible_job_retention_days = ? WHERE id = ?", retentionDays, project.OrganizationID)
+	jobRepo := repository.NewAnsibleJobRepository(f.db)
+	if _, err := jobRepo.CleanupExpiredJobs(project.OrganizationID, retentionDays); err != nil {
+		t.Fatalf("applying the template retention: %v", err)
 	}
 	if n := f.rows(t, "SELECT count(*) FROM ansible_jobs WHERE id = ?", old.ID); n != 1 {
 		t.Error("the cleanup deleted a job the template's retention of 0 keeps")
+	}
+	f.exec(t, "UPDATE ansible_job_templates SET retention_days = NULL WHERE id = ?", f.template)
+	if n, err := jobRepo.CleanupExpiredJobs(project.OrganizationID, retentionDays); n != 1 || err != nil {
+		t.Errorf("cleanup with inherited retention deleted %d jobs, error %v, want 1 deletion", n, err)
 	}
 }
 

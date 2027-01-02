@@ -80,6 +80,18 @@ func (l *hourlyLog) due(id string, now time.Time) bool {
 	return true
 }
 
+// runnerJobType is the kind of work an id of the runner API names.
+func runnerJobType(id string) models.JobType {
+	switch {
+	case isWorkItem(id):
+		return models.JobTypeWorkItem
+	case strings.HasPrefix(id, "run-"):
+		return models.JobTypeTofuRun
+	default:
+		return models.JobTypeAnsibleJob
+	}
+}
+
 type startedClaim struct {
 	runnercontract.JobStartResponse
 	kind                models.JobType
@@ -101,14 +113,9 @@ func (h *RunnerAgentHandler) claimForFailure(ctx context.Context, id string, run
 func (h *RunnerAgentHandler) claimExpected(ctx context.Context, id string, runnerID uuid.UUID, req runnercontract.JobStartRequest,
 	openUsage func(tx *gorm.DB, kind, workID string, attempt int, organizationID, runnerID uuid.UUID) error,
 ) (startedClaim, error) {
-	kind := models.JobTypeAnsibleJob
+	kind := runnerJobType(id)
 	var jobID uuid.UUID
-	switch {
-	case isWorkItem(id):
-		kind = models.JobTypeWorkItem
-	case strings.HasPrefix(id, "run-"):
-		kind = models.JobTypeTofuRun
-	default:
+	if kind == models.JobTypeAnsibleJob {
 		var err error
 		jobID, err = uuid.Parse(id)
 		if err != nil {
@@ -163,7 +170,7 @@ func (h *RunnerAgentHandler) claimExpected(ctx context.Context, id string, runne
 			usageKind, organizationID = models.UsageKindAnsibleJob, job.Project.OrganizationID
 			result.queuedAt, result.claimedAt = job.QueuedAt, job.StartedAt
 		case models.JobTypeWorkItem:
-			item, created, err := repository.NewWorkItemRepository(tx).ClaimAttempt(ctx, id, runnerID, req)
+			item, created, err := repository.NewWorkItemRepository(tx).ClaimAttempt(ctx, id, runnerID, settings.SyncTimeoutLimits(os.Getenv), req)
 			if err != nil {
 				return err
 			}

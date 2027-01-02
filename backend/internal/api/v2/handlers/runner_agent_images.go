@@ -106,7 +106,7 @@ func (h *RunnerAgentHandler) jobImage(kind models.JobType, jobID string, pool *u
 	if err != nil || img == nil {
 		return nil, err
 	}
-	out, err := h.placedRunImage(img, string(resolved.Level), pool)
+	out, err := h.placedRunImage(img, img.Reference(), img.Digest, string(resolved.Level), pool)
 	if err != nil {
 		return nil, err
 	}
@@ -120,7 +120,7 @@ func (h *RunnerAgentHandler) jobImage(kind models.JobType, jobID string, pool *u
 	return out, nil
 }
 
-// usableRunImage reads a run image a job is placed with and checks its registry. A bound image is the one
+// usableRunImage reads a run image a job is placed with. A bound image is the one
 // an Ansible job's launch kept: it must still be an Ansible image of the job's organization org, or the
 // error is errRunImageGone. Any other image that was deleted reads as nil, the platform image.
 func (h *RunnerAgentHandler) usableRunImage(id, org uuid.UUID, bound bool) (*models.RunImage, error) {
@@ -137,16 +137,11 @@ func (h *RunnerAgentHandler) usableRunImage(id, org uuid.UUID, bound bool) (*mod
 	case err != nil:
 		return nil, err
 	}
-	if !settings.RegistryAllowed(img.Image, h.allowedRegistries) {
-		return nil, fmt.Errorf("the run image %s (%s) comes from a registry images.allowed_registries does not list (%s): %w", img.Name, img.Image, strings.Join(h.allowedRegistries, ", "), errImageNotAllowed)
-	}
 	return &img, nil
 }
 
-// recordedJobImage is the run image an admitted attempt's decision recorded, rebuilt from its
-// run_images row without resolving the level rule again or writing anything (#1276, D1): nil for the
-// platform image, or for an image deleted since that the job's launch did not keep (usableRunImage). The
-// level is the one the placement record kept.
+// recordedJobImage replays the reference and digest saved at admission. The run image row
+// still determines whether the image exists and which pull credential is currently available.
 func (h *RunnerAgentHandler) recordedJobImage(placement models.JobPlacement, pool *uuid.UUID, org uuid.UUID, bound bool) (*runnercontract.JobImage, error) {
 	if placement.Identity == nil || placement.Identity.RunImageID == nil {
 		return nil, nil //nolint:nilnil // the platform image
@@ -155,18 +150,30 @@ func (h *RunnerAgentHandler) recordedJobImage(placement models.JobPlacement, poo
 	if err != nil || img == nil {
 		return nil, err
 	}
-	return h.placedRunImage(img, placement.ImageLevel, pool)
+	ref, digest := placement.Identity.RunImageReference, placement.Identity.RunImageDigest
+	if ref == "" {
+		ref, digest = img.Reference(), img.Digest
+	}
+	return h.placedRunImage(img, ref, digest, placement.ImageLevel, pool)
+}
+
+// hasImagePullCredential allows the current credential only for the registry it is configured for.
+func hasImagePullCredential(img *models.RunImage, ref string) bool {
+	return img.RegistryCredentialID != nil && (ref == "" || imageRegistryHost(img.Image) == imageRegistryHost(ref))
 }
 
 // placedRunImage is a run image as a launcher places it, with the pull Secret the job's pool offers for
 // its registry.
-func (h *RunnerAgentHandler) placedRunImage(img *models.RunImage, level string, pool *uuid.UUID) (*runnercontract.JobImage, error) {
+func (h *RunnerAgentHandler) placedRunImage(img *models.RunImage, ref, digest, level string, pool *uuid.UUID) (*runnercontract.JobImage, error) {
+	if !settings.RegistryAllowed(ref, h.allowedRegistries) {
+		return nil, fmt.Errorf("checking the registry of run image %s (%s) against images.allowed_registries (%s): %w", img.Name, ref, strings.Join(h.allowedRegistries, ", "), errImageNotAllowed)
+	}
 	out := &runnercontract.JobImage{
-		ID: img.ID.String(), Ref: img.Reference(), Digest: img.Digest, Level: level,
-		Kind: img.Kind, PullCredential: img.RegistryCredentialID != nil,
+		ID: img.ID.String(), Ref: ref, Digest: digest, Level: level,
+		Kind: img.Kind, PullCredential: hasImagePullCredential(img, ref),
 	}
 	if pool != nil {
-		ps, err := repository.NewPullSecretRepository(h.db).ForRegistry(*pool, imageRegistryHost(img.Image))
+		ps, err := repository.NewPullSecretRepository(h.db).ForRegistry(*pool, imageRegistryHost(ref))
 		if err != nil {
 			return nil, err
 		}
@@ -264,7 +271,7 @@ func (h *RunnerAgentHandler) ownPreparationImage(cv *models.ConfigurationVersion
 	if err != nil || img == nil {
 		return nil, err
 	}
-	return h.placedRunImage(img, string(settings.LevelWorkspace), pool)
+	return h.placedRunImage(img, img.Reference(), img.Digest, string(settings.LevelWorkspace), pool)
 }
 
 // preparationDefaultImage is an image the platform chose for a preparation, which a launcher pulls
@@ -390,7 +397,7 @@ func (h *RunnerAgentHandler) GetJobPullCredential(c *gin.Context) {
 			}
 			return err
 		}
-		if img.RegistryCredentialID == nil {
+		if !hasImagePullCredential(&img, claim.placement.Identity.RunImageReference) {
 			jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "the run image is pulled without a credential")
 			return errPullCredentialAnswered
 		}

@@ -189,7 +189,7 @@ func blockedProviderPlatformPublish(t *testing.T, db *gorm.DB, org *models.Organ
 
 	url := fmt.Sprintf("/organizations/%s/registry-providers/private/%s/%s/versions/1.0.0/platforms", org.Name, org.Name, provider.Name)
 	filename := "terraform-provider-inflight_1.0.0_linux_amd64.zip"
-	binary := []byte("provider binary")
+	binary := providerArchive("provider binary")
 	shasums := fmt.Appendf(nil, "%x  %s\n", sha256.Sum256(binary), filename)
 	req := providerPlatformRequest(t, url, "amd64", filename, keyID, "5.0", binary, shasums, sign(shasums, false))
 	return func(ctx context.Context) error {

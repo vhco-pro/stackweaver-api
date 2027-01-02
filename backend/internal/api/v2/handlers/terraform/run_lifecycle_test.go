@@ -168,6 +168,11 @@ func TestPlanAndApplyPhases(t *testing.T) {
 		{"plan-only: the apply is unreachable", planned(models.RunStatusPlannedAndFinished, models.RunOperationPlanOnly), "finished", "unreachable", "2026-11-09T10:00:10Z"},
 		{"discarded at planned: the apply is unreachable", planned(models.RunStatusDiscarded, models.RunOperationPlanAndApply), "finished", "unreachable", "2026-11-09T10:00:10Z"},
 		{"errored plan: the apply is unreachable", models.Run{Status: models.RunStatusErrored, Operation: models.RunOperationPlanAndApply, CreatedAt: tCreated, StartedAt: ptrTime(tStarted), CompletedAt: ptrTime(tEnded)}, "errored", "unreachable", "2026-11-09T10:00:10Z"},
+		{"canceled during the post-apply tasks: the apply finished", func() models.Run {
+			r := planned(models.RunStatusCancelled, models.RunOperationPlanAndApply)
+			r.ApplyStartedAt, r.CompletedAt, r.StatusDetail = ptrTime(tApplying), ptrTime(tEnded), models.RunCanceledAfterApplyDetail
+			return r
+		}(), "finished", "finished", "2026-11-09T10:00:10Z"},
 		{"errored apply", func() models.Run {
 			r := planned(models.RunStatusErrored, models.RunOperationPlanAndApply)
 			r.ApplyStartedAt, r.CompletedAt = ptrTime(tApplying), ptrTime(tEnded)

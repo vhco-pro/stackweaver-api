@@ -116,7 +116,7 @@ type discoveryContext struct {
 func (h *PlaybookHandler) resolveDiscoveryContext(c *gin.Context, connectionID, destination string, write bool) *discoveryContext {
 	org, err := h.orgRepo.GetByName(c.Param("name"))
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return nil
 	}
 	user, err := h.authService.GetUserFromContext(c)
@@ -164,15 +164,20 @@ func (h *PlaybookHandler) resolveDiscoveryContext(c *gin.Context, connectionID, 
 		}
 	}
 	conn, err := h.vcsConnectionRepo.GetInOrganization(ctx, connID, org.ID)
-	if err == nil && !connectionVisibleForDiscovery(ctx, h.rbacService, user.ID, conn) {
-		err = gorm.ErrRecordNotFound
-	}
-	if err == nil && projectID != uuid.Nil {
-		conn, err = h.vcsConnectionRepo.OrganizationScope().WithContext(ctx).VCSConnectionForProject(connID, projectID)
-	}
 	if err != nil {
+		jsonapi.WriteLookupError(c, err, "VCS connection not found")
+		return nil
+	}
+	if !connectionVisibleForDiscovery(ctx, h.rbacService, user.ID, conn) {
 		writeDiscoveryConnectionMissing(c)
 		return nil
+	}
+	if projectID != uuid.Nil {
+		conn, err = h.vcsConnectionRepo.OrganizationScope().WithContext(ctx).VCSConnectionForProject(connID, projectID)
+		if err != nil {
+			jsonapi.WriteLookupError(c, err, "VCS connection not found")
+			return nil
+		}
 	}
 	return &discoveryContext{org: org, conn: conn, projectID: projectID, userID: user.ID}
 }

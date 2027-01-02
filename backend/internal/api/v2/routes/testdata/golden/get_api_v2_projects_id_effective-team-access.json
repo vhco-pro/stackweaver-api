@@ -23,6 +23,33 @@
             "locking": true,
             "move": false,
             "run-tasks": false,
+            "sentinel-mocks": "none",
+            "state-versions": "none",
+            "variables": "none"
+          }
+        },
+        "id": "\u003cuuid\u003e",
+        "type": "effective-team-access"
+      },
+      {
+        "attributes": {
+          "access": "custom",
+          "grant-id": "\u003cuuid\u003e",
+          "project-access": {
+            "settings": "read",
+            "teams": "none",
+            "variable-sets": "none"
+          },
+          "project-id": "\u003cuuid\u003e",
+          "source": "project",
+          "team-id": "\u003cuuid\u003e",
+          "team-name": "run-readers",
+          "workspace-access": {
+            "create": false,
+            "delete": false,
+            "locking": false,
+            "move": false,
+            "run-tasks": false,
             "runs": "read",
             "sentinel-mocks": "none",
             "state-versions": "none",
@@ -117,9 +144,9 @@
       "pagination": {
         "current-page": 1,
         "next-page": null,
-        "page-size": 3,
+        "page-size": 4,
         "prev-page": null,
-        "total-count": 3,
+        "total-count": 4,
         "total-pages": 1
       }
     }

@@ -69,7 +69,7 @@ func (h *OIDCConfigDispatchHandler) SetRecorder(r coreaudit.Recorder) {
 func (h *OIDCConfigDispatchHandler) List(c *gin.Context) {
 	org, err := h.orgRepo.GetByName(c.Param("name"))
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Organization not found")
+		jsonapi.WriteLookupError(c, err, "Organization not found")
 		return
 	}
 

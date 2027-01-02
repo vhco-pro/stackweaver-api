@@ -226,12 +226,15 @@ const lookupOrgByDomainTTL = 60 * time.Second
 // (mirror the empty-result branch) so the response is shape-identical
 // for "domain doesn't exist" and "domain exists but org opted out" -
 // no existence oracle.
-func (p *AuthProxy) orgAllowsDomainDiscovery(ctx context.Context, orgID string) bool {
+//
+// The error says that the settings could not be read, so that the caller does not keep an answer
+// that hides the organization for that reason.
+func (p *AuthProxy) orgAllowsDomainDiscovery(ctx context.Context, orgID string) (bool, error) {
 	if orgID == "" {
-		return false
+		return false, nil
 	}
 	fields, err := p.loginSettings(ctx, orgID)
-	return err == nil && fields.AllowDomainDiscovery
+	return err == nil && fields.AllowDomainDiscovery, err
 }
 
 // LookupOrgByDomain handles GET /auth/orgs/by-domain?domain=<domain>.
@@ -273,6 +276,37 @@ func (p *AuthProxy) LookupOrgByDomain(c *gin.Context) {
 		return
 	}
 
+	// Requests for the same domain share one lookup. It does not depend on who asks, and it outlives
+	// the request that started it, because others can be waiting for the same answer.
+	shared, _, err := p.settingsCache.fetchOrShare(cacheKey, func() (any, error) {
+		if cached, ok := p.settingsCache.get(cacheKey); ok {
+			return &domainLookup{status: http.StatusOK, body: cached}, nil
+		}
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), domainLookupTimeout)
+		defer cancel()
+		return p.lookUpDomain(ctx, domain, cacheKey)
+	})
+	if err != nil {
+		logger.Errorf("Failed to look up org by domain: %s", failure.Class(err))
+		respondError(c, http.StatusBadGateway, "failed to look up organisation")
+		return
+	}
+	answer := shared.(*domainLookup)
+	c.Data(answer.status, "application/json", answer.body)
+}
+
+// domainLookupTimeout bounds one lookup, which is a search and the settings of what it finds.
+const domainLookupTimeout = 30 * time.Second
+
+// domainLookup is what every request that shared a lookup answers.
+type domainLookup struct {
+	status int
+	body   []byte
+}
+
+// lookUpDomain asks Zitadel for the organizations of a domain and stores the filtered answer. An
+// error answer of Zitadel is passed on and not stored.
+func (p *AuthProxy) lookUpDomain(ctx context.Context, domain, cacheKey string) (*domainLookup, error) {
 	body := map[string]any{
 		"queries": []map[string]any{
 			{"domainQuery": map[string]any{
@@ -281,15 +315,12 @@ func (p *AuthProxy) LookupOrgByDomain(c *gin.Context) {
 			}},
 		},
 	}
-	respBody, statusCode, err := p.proxyJSON(c.Request.Context(), http.MethodPost, "/v2/organizations/_search", body)
+	respBody, statusCode, err := p.proxyJSON(ctx, http.MethodPost, "/v2/organizations/_search", body)
 	if err != nil {
-		logger.Errorf("Failed to look up org by domain: %s", failure.Class(err))
-		respondError(c, http.StatusBadGateway, "failed to look up organisation")
-		return
+		return nil, err
 	}
 	if statusCode != http.StatusOK {
-		c.Data(statusCode, "application/json", respBody)
-		return
+		return &domainLookup{status: statusCode, body: respBody}, nil
 	}
 
 	// Strip the response down to just id/name/primaryDomain so we never leak
@@ -311,10 +342,10 @@ func (p *AuthProxy) LookupOrgByDomain(c *gin.Context) {
 		// handling for an infallible empty-array case.
 		empty := []byte(`{"result":[]}`)
 		p.settingsCache.set(cacheKey, empty, lookupOrgByDomainTTL)
-		c.Data(http.StatusOK, "application/json", empty)
-		return
+		return &domainLookup{status: http.StatusOK, body: empty}, nil
 	}
 
+	complete := true
 	out := make([]map[string]string, 0, len(parsed.Result))
 	for _, org := range parsed.Result {
 		if org.State != "ORGANIZATION_STATE_ACTIVE" {
@@ -324,7 +355,12 @@ func (p *AuthProxy) LookupOrgByDomain(c *gin.Context) {
 		// flag. Filter out orgs that have opted out so the unauth caller
 		// can't enumerate domain → org mappings against the operator's
 		// explicit policy.
-		if !p.orgAllowsDomainDiscovery(c.Request.Context(), org.ID) {
+		allowed, err := p.orgAllowsDomainDiscovery(ctx, org.ID)
+		if err != nil {
+			logger.Warnf("LookupOrgByDomain: leaving out an organization: %s", failure.Class(err))
+			complete = false
+		}
+		if !allowed {
 			continue
 		}
 		out = append(out, map[string]string{
@@ -336,14 +372,14 @@ func (p *AuthProxy) LookupOrgByDomain(c *gin.Context) {
 
 	// Cache the filtered response so subsequent probes for the same
 	// domain hit the cache. Empty results are also cached - the whole
-	// point of the negative-result amortisation.
+	// point of the negative-result amortisation. An answer that misses
+	// an organization whose settings could not be read is not.
 	respBytes, err := json.Marshal(ResultPassthroughResponse{Result: out})
 	if err != nil {
-		// Marshal failure on a fully-typed map should never happen.
-		// Fall through to direct response without caching.
-		c.JSON(http.StatusOK, ResultPassthroughResponse{Result: out})
-		return
+		return nil, failure.Wrap("encoding the organizations", err)
 	}
-	p.settingsCache.set(cacheKey, respBytes, lookupOrgByDomainTTL)
-	c.Data(http.StatusOK, "application/json", respBytes)
+	if complete {
+		p.settingsCache.set(cacheKey, respBytes, lookupOrgByDomainTTL)
+	}
+	return &domainLookup{status: http.StatusOK, body: respBytes}, nil
 }

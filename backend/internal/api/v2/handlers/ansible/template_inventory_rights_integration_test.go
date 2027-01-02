@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -30,6 +31,7 @@ import (
 	"github.com/michielvha/stackweaver/core/repository"
 	ansiblesvc "github.com/michielvha/stackweaver/core/services/ansible"
 	"github.com/michielvha/stackweaver/core/services/variable"
+	"gorm.io/gorm"
 )
 
 const inventoryProjectRefusal = "You don't have permission to run jobs in the inventory's project"
@@ -60,10 +62,12 @@ func (c inventoryCaller) answer(allowed, missing int) int {
 // inventoryRightsFixture is directLaunchFixture behind every route that names an inventory.
 type inventoryRightsFixture struct {
 	*directLaunchFixture
-	engine    *gin.Engine
-	callers   []inventoryCaller
-	variables *variable.Service
-	jobs      *ansiblesvc.JobService
+	engine *gin.Engine
+	// middleware is what every route of the engine runs behind.
+	middleware []gin.HandlerFunc
+	callers    []inventoryCaller
+	variables  *variable.Service
+	jobs       *ansiblesvc.JobService
 	// playbookP2 and credentialP2 are P's. constructed is P's too and has Q's inventory as its input.
 	playbookP2, credentialP2, constructed uuid.UUID
 }
@@ -147,13 +151,14 @@ func setupInventoryRights(t *testing.T) *inventoryRightsFixture {
 	f.engine = gin.New()
 	v2 := f.engine.Group("/api/v2")
 	authenticate := middleware.AuthMiddleware(authService)
-	v2.Use(func(c *gin.Context) {
+	f.middleware = []gin.HandlerFunc{func(c *gin.Context) {
 		if id, err := uuid.Parse(c.GetHeader("X-Test-User")); err == nil {
 			c.Set("user_id", id)
 			return
 		}
 		authenticate(c)
-	}, middleware.RBACLookupMemo(), middleware.OrgResolutionWall(middleware.NewDBOrgResolver(db)))
+	}, middleware.RBACLookupMemo(), middleware.OrgResolutionWall(middleware.NewDBOrgResolver(db))}
+	v2.Use(f.middleware...)
 	v2.POST("/organizations/:name/ansible/jobs", jobs.LaunchByOrganization)
 	v2.POST("/ansible/jobs/:id/actions/relaunch", jobs.Relaunch)
 	v2.POST("/organizations/:name/ansible/job-templates", templates.CreateTemplateByOrganization)
@@ -176,6 +181,45 @@ func setupInventoryRights(t *testing.T) *inventoryRightsFixture {
 	v2.PATCH("/ansible/workflow-nodes/:id", workflows.UpdateNode)
 	v2.POST("/ansible/workflows/:id/launch", workflows.LaunchWorkflow)
 	return f
+}
+
+// during runs request while another transaction has hold's lock, makes change there once the request
+// waits for it, and commits.
+func (f *inventoryRightsFixture) during(t *testing.T, hold, change func(tx *gorm.DB) error, request func() (int, []byte)) (code int, body []byte) {
+	t.Helper()
+	done := make(chan struct{})
+	err := f.db.Transaction(func(tx *gorm.DB) error {
+		var holder int
+		if err := errors.Join(hold(tx), tx.Raw("SELECT pg_backend_pid()").Scan(&holder).Error); err != nil {
+			return err
+		}
+		go func() {
+			defer close(done)
+			code, body = request()
+		}()
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			var waits bool
+			if err := f.db.Raw("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid)))", holder).Scan(&waits).Error; err != nil {
+				return err
+			}
+			if waits {
+				return change(tx)
+			}
+			if time.Now().After(deadline) {
+				return errors.New("the request never waited for the lock")
+			}
+		}
+	})
+	<-done
+	if err != nil {
+		t.Fatal(err)
+	}
+	return code, body
+}
+
+// revoke takes the caller's rights in Q away.
+func (f *inventoryRightsFixture) revoke(tx *gorm.DB, caller inventoryCaller) error {
+	return tx.Exec("DELETE FROM team_project_accesses WHERE project_id = ? AND team_id IN (SELECT team_id FROM team_members WHERE user_id = ?)", f.q.ID, caller.user).Error
 }
 
 func (f *inventoryRightsFixture) seed(t *testing.T, rows ...any) {

@@ -122,32 +122,38 @@ func (h *WorkspaceRunTaskHandlerV2) authWorkspace(c *gin.Context, workspaceID st
 		taskError(c, http.StatusUnauthorized, "Unauthorized", "Authentication required")
 		return nil, false
 	}
-	ws, err := h.workspaceRepo.GetByID(workspaceID)
-	if err != nil {
-		taskError(c, http.StatusNotFound, "Not Found", missing)
-		return nil, false
-	}
 	perm := rbac.PermissionWorkspaceRead
 	if write {
 		perm = rbac.PermissionRunTasks
 	}
-	if hasWorkspaceRunTaskAccess(c.Request.Context(), h.rbacService, user.ID, ws, ws.Project.OrganizationID, perm) {
+	allowed := func(ws *models.Workspace) bool {
+		return hasWorkspaceRunTaskAccess(c.Request.Context(), h.rbacService, user.ID, ws, ws.Project.OrganizationID, perm)
+	}
+	ws, err := h.workspaceRepo.GetByID(workspaceID)
+	if err != nil {
+		writeWorkspaceLoadError(c, err, h.workspaceRepo, h.rbacService, workspaceID, missing, allowed)
+		return nil, false
+	}
+	if allowed(ws) {
 		return ws, true
 	}
 	apierror.RefuseInProject(c, h.rbacService, user.ID, ws.ProjectID, "You do not have permission to manage this workspace's run tasks", missing)
 	return nil, false
 }
 
-// loadForCaller loads an attachment by :tid, verifies it belongs to the :id workspace, and
-// authorizes the caller.
+// loadForCaller authorizes the caller on the :id workspace and loads its attachment :tid. An attachment
+// of another workspace is not found here.
 func (h *WorkspaceRunTaskHandlerV2) loadForCaller(c *gin.Context, write bool) (*models.WorkspaceTask, *models.Workspace, bool) {
-	wt, err := h.repo.GetByID(c.Param("tid"))
-	if err != nil || wt.WorkspaceID != c.Param("id") {
-		taskError(c, http.StatusNotFound, "Not Found", "Workspace run task not found")
+	ws, ok := h.authWorkspace(c, c.Param("id"), write, "Workspace run task not found")
+	if !ok {
 		return nil, nil, false
 	}
-	ws, ok := h.authWorkspace(c, wt.WorkspaceID, write, "Workspace run task not found")
-	return wt, ws, ok
+	wt, err := h.repo.GetInWorkspace(c.Request.Context(), c.Param("tid"), ws.ID)
+	if err != nil {
+		jsonapi.WriteLookupError(c, err, "Workspace run task not found")
+		return nil, nil, false
+	}
+	return wt, ws, true
 }
 
 // normalizeStages resolves the stages of a write: explicit `stages` wins, else a singular `stage`
@@ -192,7 +198,11 @@ func (h *WorkspaceRunTaskHandlerV2) Create(c *gin.Context) {
 		return
 	}
 	task, err := h.taskRepo.GetByID(taskID)
-	if err != nil || task.OrganizationID != ws.Project.OrganizationID {
+	if err != nil {
+		jsonapi.WriteLookupError(c, err, "Run task not found in this workspace's organization")
+		return
+	}
+	if task.OrganizationID != ws.Project.OrganizationID {
 		// Cross-org tasks 404 (not 403) to avoid confirming another tenant's task ids.
 		taskError(c, http.StatusNotFound, "Not Found", "Run task not found in this workspace's organization")
 		return

@@ -3,9 +3,11 @@
 package routes
 
 import (
+	"os"
 	"time"
 
 	"github.com/michielvha/stackweaver/backend/internal/api/keyqueue"
+	"github.com/michielvha/stackweaver/core/settings"
 )
 
 // KeyQueues are the queues in which requests for one record wait in memory instead of on a pooled
@@ -19,6 +21,8 @@ type KeyQueues struct {
 	// WaitingDeliveries limits the bytes of the deliveries that WebhookCaptures keeps waiting, for each
 	// organization and for the replica.
 	WaitingDeliveries *keyqueue.Budget
+	// Inventories queues the launches, provisioning callbacks, edits and sync requests of an inventory by its ID.
+	Inventories *keyqueue.Queue
 	// InventoryDeletes queues the deletes of an inventory by its ID.
 	InventoryDeletes *keyqueue.Queue
 	// ConnectionRemovals queues the removals of a VCS connection by its ID.
@@ -49,6 +53,7 @@ func NewKeyQueues() KeyQueues {
 		JobReports:         keyqueue.New("job report", keyqueue.Options{MaxWaiters: maxKeyWaiters, Timeout: jobReportTimeout}),
 		WebhookCaptures:    keyqueue.New("webhook capture", keyqueue.Options{}),
 		WaitingDeliveries:  keyqueue.NewBudget(maxOrganizationDeliveryBytes, maxDeliveryBytes),
+		Inventories:        keyqueue.New("inventory", keyqueue.Options{Timeout: settings.LaunchWaitBound(os.Getenv)}),
 		InventoryDeletes:   keyqueue.New("inventory delete", keyqueue.Options{MaxWaiters: maxKeyWaiters, Timeout: deleteTimeout}),
 		ConnectionRemovals: keyqueue.New("VCS connection removal", keyqueue.Options{MaxWaiters: maxKeyWaiters, Timeout: deleteTimeout}),
 	}

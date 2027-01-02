@@ -95,7 +95,7 @@ func TestRegistryPublishLimit_Admission(t *testing.T) {
 	moduleA, moduleB := a.module(t, "limited"), b.module(t, "limited")
 	provider := a.provider(t, "limited")
 	archive := moduleTarball(t, "output \"id\" { value = \"test\" }\n")
-	platform, _ := a.providerRequest(t, provider, "amd64", []byte("binary"), false)
+	platform, _ := a.providerRequest(t, provider, "amd64", providerArchive("binary"), false)
 	holdRegistryUpload(t, routeA, a.moduleRequest(t, moduleA, "1.0.0", archive))
 	holdRegistryUpload(t, routeA, platform)
 	checkRegistryPublishBusy(t, routeA, a.moduleRequest(t, moduleA, "1.0.1", archive))

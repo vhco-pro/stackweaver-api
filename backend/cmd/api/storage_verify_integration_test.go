@@ -563,7 +563,8 @@ func (f verifyFixture) publishProvider(t *testing.T) (models.ProviderVersion, mo
 	createVerifyRow(t, f.db, key, &key.ID)
 
 	const filename = "provider.zip"
-	binary := []byte("test zip")
+	// The smallest valid zip: an end-of-central-directory record and nothing else.
+	binary := append([]byte("PK\x05\x06"), make([]byte, 18)...)
 	shasums := fmt.Appendf(nil, "%x  %s\n", sha256.Sum256(binary), filename)
 	var signature bytes.Buffer
 	require.NoError(t, openpgp.DetachSign(&signature, signer, bytes.NewReader(shasums), nil))

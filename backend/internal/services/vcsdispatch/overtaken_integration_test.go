@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/michielvha/stackweaver/backend/internal/api/keyqueue"
 	"github.com/michielvha/stackweaver/core/dbtest"
 	"github.com/michielvha/stackweaver/core/models"
 )
@@ -103,5 +104,42 @@ func TestAnOvertakenDeliveryStops(t *testing.T) {
 				t.Errorf("recorded %s of %s: %q, want the older delivery %s", last.Status, last.Commit, last.Message, tc.olderEvent)
 			}
 		})
+	}
+}
+
+// A launch that waits for its inventory's turn is checked again when its job is made: a newer commit that
+// came meanwhile has launched the template already.
+func TestAnOvertakenLaunchMakesNoJob(t *testing.T) {
+	db := testDB(t)
+	repo := "acme/dispatch-" + uuid.NewString()[:8]
+	f := newTenant(t, db, repo)
+	comparisons := map[string]string{
+		commitBase + "..." + commitB: `{"status":"ahead","files":[{"filename":"README.md"}]}`,
+	}
+	newerD, olderD := deliveries(t, db, comparisons), deliveries(t, db, comparisons)
+	olderD.InventoryQueue = keyqueue.New("inventory", keyqueue.Options{})
+	if _, err := newerD.Polls.RecordBaseline(t.Context(), f.checkpoint(t, newerD, repo).ID, commitBase, ""); err != nil {
+		t.Fatal(err)
+	}
+	release := holdInventory(t, olderD.InventoryQueue, f.template.InventoryID)
+	older := push(repo, commitA, Target{Connection: f.conn})
+	older.Source, older.PreviousCommit = models.VCSChangeSourceWebhook, commitBase
+	done := make(chan error, 1)
+	go func() {
+		_, err := olderD.DeliverPush(context.WithoutCancel(t.Context()), older)
+		done <- err
+	}()
+	waitsForInventory(t, olderD.InventoryQueue, f.template.InventoryID)
+	deliver(t, newerD, f, repo, commitA, commitB)
+	release()
+	if err := <-done; err != nil {
+		t.Fatalf("the older delivery: %v", err)
+	}
+	var commits []string
+	if err := db.Model(&models.AnsibleJob{}).Where("template_id = ?", f.template.ID).Pluck("push_commit", &commits).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(commits) != 1 || commits[0] != commitB {
+		t.Errorf("the template has jobs of %v, want one of %s", commits, commitB)
 	}
 }

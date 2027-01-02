@@ -50,6 +50,8 @@ func launchAccepted(c *gin.Context, err error, failure string) bool {
 		jsonapi.WriteError(c, http.StatusConflict, "Conflict", callbackJobRelaunchDetail)
 	case errors.Is(err, ansible.ErrRunImageUnavailable):
 		jsonapi.WriteError(c, http.StatusConflict, "Conflict", runImageUnavailableDetail)
+	case errors.Is(err, ansible.ErrJobPoolDeleted):
+		jsonapi.WriteError(c, http.StatusConflict, "Conflict", jobPoolDeletedDetail)
 	case errors.Is(err, ansible.ErrJobPlaybookDeleted):
 		jsonapi.WriteError(c, http.StatusConflict, "Conflict", jobPlaybookDeletedDetail)
 	case answeredDeletedParent(c, err):

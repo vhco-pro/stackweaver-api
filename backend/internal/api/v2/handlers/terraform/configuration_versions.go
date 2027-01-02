@@ -76,7 +76,7 @@ func (h *ConfigurationVersionHandlerV2) Create(c *gin.Context) {
 	// Verify workspace exists
 	workspace, err := h.workspaceRepo.GetByID(workspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return
 	}
 	if !h.authorizeWorkspaceRuns(c, workspace) {
@@ -189,7 +189,7 @@ func (h *ConfigurationVersionHandlerV2) authorizeWorkspaceRead(c *gin.Context, w
 	}
 	ws, err := h.workspaceRepo.GetByID(workspaceID)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Workspace not found")
+		jsonapi.WriteLookupError(c, err, "Workspace not found")
 		return false
 	}
 	ctx := c.Request.Context()
@@ -215,7 +215,7 @@ func (h *ConfigurationVersionHandlerV2) Get(c *gin.Context) {
 
 	configVersion, err := h.configVersionRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Configuration version not found")
+		jsonapi.WriteLookupError(c, err, "Configuration version not found")
 		return
 	}
 	if !h.authorizeWorkspaceRead(c, configVersion.WorkspaceID, "Configuration version not found", true) {
@@ -263,7 +263,7 @@ func (h *ConfigurationVersionHandlerV2) Upload(c *gin.Context) {
 
 	configVersion, err := h.configVersionRepo.GetByID(id)
 	if err != nil {
-		jsonapi.WriteError(c, http.StatusNotFound, "Not Found", "Configuration version not found")
+		jsonapi.WriteLookupError(c, err, "Configuration version not found")
 		return
 	}
 
