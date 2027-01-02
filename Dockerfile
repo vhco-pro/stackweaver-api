@@ -17,7 +17,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
 
 # Runtime stage — distroless:nonroot eliminates all OS-level CVEs
 # Includes ca-certificates and tzdata, runs as nonroot (UID 65534)
-FROM gcr.io/distroless/static:nonroot@sha256:18f4cc26c9ffa7f20a359298be7deadac5c607c8e03a02b8119f1a5fc2f82c99
+FROM gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 
 COPY --from=builder /build/stackweaver-api /stackweaver-api
 # No config.yaml is baked in. The API reads CONFIG_PATH, falls back to config/config.yaml, and
