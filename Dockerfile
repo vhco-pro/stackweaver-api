@@ -20,6 +20,8 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
 FROM gcr.io/distroless/static:nonroot@sha256:18f4cc26c9ffa7f20a359298be7deadac5c607c8e03a02b8119f1a5fc2f82c99
 
 COPY --from=builder /build/stackweaver-api /stackweaver-api
+COPY licenses/stackweaver-distribution.LICENSE /usr/share/licenses/stackweaver/LICENSE
+COPY LICENSE NOTICE /usr/share/licenses/stackweaver/source/
 # No config.yaml is baked in. The API reads CONFIG_PATH, falls back to config/config.yaml, and
 # runs on environment variables alone when neither resolves - which is how both the Helm chart
 # and the Docker Compose bundle deploy it. Shipping the file made a config nothing loads part of
