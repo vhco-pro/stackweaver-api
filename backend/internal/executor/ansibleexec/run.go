@@ -295,7 +295,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	// project update does: the play would run without its content, or with another version of it.
 	galaxyCache := &GalaxyCache{Reader: executor.NewCache(c, opts.CacheDir, opts.CacheRemoteExhausted)}
 	if arts.Cache != nil {
-		galaxyCache.Entries = arts.Cache.Entries
+		galaxyCache.Entries = arts.Cache.All()
 	}
 	galaxyEnv := stages.with()
 	mask.AddEnv(galaxyEnv)

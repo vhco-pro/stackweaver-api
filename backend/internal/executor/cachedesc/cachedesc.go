@@ -220,6 +220,9 @@ type Requirement struct {
 	Version string
 	// Type is "git" for a git source, "url" or "file" for those, empty for Galaxy.
 	Type string
+	// Source is the Galaxy server the requirement names, by its address or its name in the job's
+	// configuration; empty for none.
+	Source string
 }
 
 var exactVersion = regexp.MustCompile(`^v?[0-9]+(\.[0-9]+)*([-+][0-9A-Za-z.-]+)?$`)
@@ -246,6 +249,9 @@ type Requirements struct {
 	Roles       []Requirement
 	// RoleList is whether the file is the older bare list of roles rather than a mapping.
 	RoleList bool
+	// Aliased is whether the file uses YAML aliases or merge keys. It can then ask for more, or for
+	// something else, than the lists show.
+	Aliased bool
 	// Empty is whether the file declares nothing at all, not even an empty list; ansible-galaxy
 	// refuses such a file.
 	Empty bool
@@ -263,6 +269,7 @@ func ParseRequirements(data []byte) (Requirements, error) {
 		out.Empty = true
 		return out, nil
 	}
+	walk(&node, func(n *yaml.Node) { out.Aliased = out.Aliased || n.Kind == yaml.AliasNode })
 	root := node.Content[0]
 	switch root.Kind {
 	case yaml.SequenceNode:
@@ -312,6 +319,7 @@ func requirement(item *yaml.Node) Requirement {
 		}
 		r.Version = fields["version"]
 		r.Type = firstNonEmpty(fields["type"], fields["scm"], fields["source_type"])
+		r.Source = requirementSource(item)
 	case yaml.DocumentNode, yaml.SequenceNode, yaml.AliasNode:
 		return Requirement{}
 	}
@@ -322,6 +330,25 @@ func requirement(item *yaml.Node) Requirement {
 		r.Type = ""
 	}
 	return r
+}
+
+// requirementSource is the source of a requirement, also one that a YAML alias or merge key supplies.
+// A source in another form than text is returned as one that names no server.
+func requirementSource(item *yaml.Node) string {
+	var fields struct {
+		Source any `yaml:"source"`
+	}
+	if err := item.Decode(&fields); err != nil {
+		return "unreadable"
+	}
+	switch source := fields.Source.(type) {
+	case nil:
+		return ""
+	case string:
+		return source
+	default:
+		return "unreadable"
+	}
 }
 
 // ParseRequirementsWithout reads a requirements file as a job that takes the collections names from its

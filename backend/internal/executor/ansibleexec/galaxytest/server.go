@@ -30,6 +30,8 @@ type Collection struct {
 	Namespace, Name, Version string
 	// Dependencies are the collections it needs, namespace.name to a version range.
 	Dependencies map[string]string
+	// Edition tells two collections of one name and version apart; it is in the README.
+	Edition string
 }
 
 // FQCN is the collection's namespace.name.
@@ -42,7 +44,7 @@ func (c Collection) Module() string { return c.FQCN() + ".which" }
 // files are the files of the collection as an install lays them out.
 func (c Collection) files() map[string][]byte {
 	files := map[string][]byte{
-		"README.md":        []byte("# " + c.FQCN() + "\n"),
+		"README.md":        []byte("# " + c.FQCN() + "\n" + c.Edition),
 		"meta/runtime.yml": []byte("requires_ansible: '>=2.15.0'\n"),
 		"plugins/modules/which.py": fmt.Appendf(nil, `#!/usr/bin/python
 from ansible.module_utils.basic import AnsibleModule

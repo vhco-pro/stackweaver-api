@@ -92,8 +92,8 @@ func TestCachePromotion_ReportedEntriesReachTheRunnerThatRanTheJob(t *testing.T)
 	already := f.seedNamedCacheEntry(t, store, f.orgA, "collection", "ansible.posix", "2.2.2", "", []byte("posix"), time.Now())
 
 	manifest := &runnercontract.CacheManifest{Entries: []runnercontract.CacheEntry{
-		{Kind: runnercontract.CacheKindCollection, Name: "community.general", Version: "9.4.0"},
-		{Kind: runnercontract.CacheKindCollection, Name: already.Name, Version: already.Version},
+		{Kind: runnercontract.CacheKindCollection, Name: "community.general", Version: "9.4.0", Server: testGalaxyServer},
+		{Kind: runnercontract.CacheKindCollection, Name: already.Name, Version: already.Version, Server: testGalaxyServer},
 		{Kind: "bogus", Name: "x", Version: "1"},
 	}}
 	f.completeWithManifest(t, r, svc, "completed", manifest)
@@ -115,7 +115,7 @@ func TestCachePromotion_ReportedEntriesReachTheRunnerThatRanTheJob(t *testing.T)
 
 	// Uploading the verified entry under the promotion settles it.
 	body := []byte("community.general 9.4.0 tarball")
-	q := url.Values{"name": {"community.general"}, "version": {"9.4.0"}, "promotion": {p.ID}}
+	q := url.Values{"name": {"community.general"}, "version": {"9.4.0"}, "server": {testGalaxyServer}, "promotion": {p.ID}}
 	if rec := cacheDo(t, r, "a1", http.MethodPut, cachePath("collection", sha256Hex(body), q), body); rec.Code != http.StatusCreated {
 		t.Fatalf("upload: %d %s", rec.Code, rec.Body.String())
 	}
@@ -133,7 +133,7 @@ func TestCachePromotion_FailedJobReportsNothing(t *testing.T) {
 	f := setupAgentPrepFixture(t)
 	f.cleanupPromotions(t)
 	r, svc := f.promotionRouter(newSnapshotStore())
-	f.completeWithManifest(t, r, svc, "failed", &runnercontract.CacheManifest{Entries: []runnercontract.CacheEntry{{Kind: runnercontract.CacheKindCollection, Name: "community.general", Version: "9.4.0"}}})
+	f.completeWithManifest(t, r, svc, "failed", &runnercontract.CacheManifest{Entries: []runnercontract.CacheEntry{{Kind: runnercontract.CacheKindCollection, Name: "community.general", Version: "9.4.0", Server: testGalaxyServer}}})
 	var n int64
 	f.db.Model(&models.CachePromotion{}).Where("organization_id = ?", f.orgA).Count(&n)
 	if n != 0 {
@@ -145,7 +145,7 @@ func TestCachePromotion_APoisonedDropIsRecordedOnTheJobAndThePool(t *testing.T) 
 	f := setupAgentPrepFixture(t)
 	f.cleanupPromotions(t)
 	r, svc := f.promotionRouter(newSnapshotStore())
-	job := f.completeWithManifest(t, r, svc, "completed", &runnercontract.CacheManifest{Entries: []runnercontract.CacheEntry{{Kind: runnercontract.CacheKindCollection, Name: "community.general", Version: "9.4.0"}}})
+	job := f.completeWithManifest(t, r, svc, "completed", &runnercontract.CacheManifest{Entries: []runnercontract.CacheEntry{{Kind: runnercontract.CacheKindCollection, Name: "community.general", Version: "9.4.0", Server: testGalaxyServer}}})
 	p := f.heartbeatPromotions(t, r, "a1", f.runnerA1).CachePromotions[0]
 
 	drop := map[string]any{"reason": "the source's tarball hashes to aaaa, the server's artifact.sha256 is bbbb", "poisoned": true}

@@ -286,10 +286,10 @@ func TestCachePromotion_SkipsOnlyWhatItsPoolHolds(t *testing.T) {
 	f.seedNamedPoolEntry(t, store, nil, "collection", "amazon.aws", "8.0.0", "", "aws, no pool", now)
 
 	f.completeWithManifest(t, r, svc, "completed", &runnercontract.CacheManifest{Entries: []runnercontract.CacheEntry{
-		{Kind: runnercontract.CacheKindCollection, Name: "ansible.posix", Version: "2.2.2"},
-		{Kind: runnercontract.CacheKindCollection, Name: "community.general", Version: "9.4.0"},
-		{Kind: runnercontract.CacheKindRole, Name: "geerlingguy.pip", Version: "3.0.3"},
-		{Kind: runnercontract.CacheKindCollection, Name: "amazon.aws", Version: "8.0.0"},
+		{Kind: runnercontract.CacheKindCollection, Name: "ansible.posix", Version: "2.2.2", Server: testGalaxyServer},
+		{Kind: runnercontract.CacheKindCollection, Name: "community.general", Version: "9.4.0", Server: testGalaxyServer},
+		{Kind: runnercontract.CacheKindRole, Name: "geerlingguy.pip", Version: "3.0.3", Server: testGalaxyServer},
+		{Kind: runnercontract.CacheKindCollection, Name: "amazon.aws", Version: "8.0.0", Server: testGalaxyServer},
 	}})
 	var got []string
 	for _, p := range f.heartbeatPromotions(t, r, "a1", f.runnerA1).CachePromotions {

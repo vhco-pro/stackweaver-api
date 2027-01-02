@@ -35,7 +35,8 @@ const promotionsPerHeartbeat = 20
 const promotionTTL = 24 * time.Hour
 
 // recordCachePromotions stores the manifest of a successful job as pending promotions for the
-// runner that ran it, leaving out what the cache of the job's pool already holds. What only another
+// runner that ran it, leaving out what the cache of the job's pool already holds from the same source
+// and a collection or role that does not name its Galaxy server. What only another
 // pool holds is promoted, so each pool fills its own part.
 func (h *RunnerAgentHandler) recordCachePromotions(c *gin.Context, kind models.JobType, jobID string, org uuid.UUID, pool *uuid.UUID, m *runnercontract.CacheManifest) error {
 	runner, ok := callingRunner(c)
@@ -50,8 +51,13 @@ func (h *RunnerAgentHandler) recordCachePromotions(c *gin.Context, kind models.J
 		if !e.Kind.Valid() || e.Name == "" || len(e.Name) > 500 || !e.ValidVersion() || len(e.Version) > 200 || len(e.Platform) > 50 {
 			continue
 		}
+		if !e.Kind.FromGalaxyServer() {
+			e.Server = ""
+		} else if e.Server == "" || e.Server != runnercontract.GalaxyServerID(e.Server) {
+			continue
+		}
 		var cached int64
-		q := poolCache(h.db.Model(&models.CacheEntry{}), org, pool).Where("kind = ? AND name = ?", e.Kind, e.Name)
+		q := poolCache(h.db.Model(&models.CacheEntry{}), org, pool).Where("kind = ? AND name = ? AND source_server = ?", e.Kind, e.Name, e.Server)
 		if e.Kind == runnercontract.CacheKindRole {
 			q = q.Where("version LIKE ?", escapeLike(e.Version)+"@%")
 		} else {

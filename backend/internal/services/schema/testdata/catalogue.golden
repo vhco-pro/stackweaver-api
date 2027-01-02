@@ -1,5 +1,5 @@
-version: 81
-inputs: 8ec38983c4bc4165346255cc1c619396f30beb281ee66c99c3f19162ce8ae8a0
+version: 82
+inputs: c03a299272d4138be4f9cebd2220ae9599a74c8e7c94dfaab72b87cba4fcaad7
 baseline: core/v0.634.0
 == fresh
 column account_welcomes.compared boolean nullable=NO
@@ -684,6 +684,7 @@ column cache_entries.organization_id uuid nullable=NO
 column cache_entries.platform character varying(50) nullable=NO default ''::character varying
 column cache_entries.sha256 character varying(64) nullable=NO
 column cache_entries.size_bytes bigint nullable=NO default 0
+column cache_entries.source_server text nullable=NO default ''::text
 column cache_entries.source_url text nullable=NO default ''::text
 column cache_entries.verification character varying(20) nullable=NO default 'verified'::character varying
 column cache_entries.version character varying(200) nullable=NO default ''::character varying
@@ -3476,6 +3477,7 @@ column cache_entries.organization_id uuid nullable=NO
 column cache_entries.platform character varying(50) nullable=NO default ''::character varying
 column cache_entries.sha256 character varying(64) nullable=NO
 column cache_entries.size_bytes bigint nullable=NO default 0
+column cache_entries.source_server text nullable=NO default ''::text
 column cache_entries.source_url text nullable=NO default ''::text
 column cache_entries.verification character varying(20) nullable=NO default 'verified'::character varying
 column cache_entries.version character varying(200) nullable=NO default ''::character varying

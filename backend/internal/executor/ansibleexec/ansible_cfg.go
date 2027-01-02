@@ -3,7 +3,7 @@
 package ansibleexec
 
 import (
-	"bufio"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -61,9 +61,11 @@ func readIniValue(f *os.File, section string, keys []string) string {
 	inSection := false
 	// current is the option last read, whose value a line indented further than it continues.
 	current, currentIndent := "", 0
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		raw := scanner.Text()
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return ""
+	}
+	for raw := range strings.Lines(string(data)) {
 		line := executor.INIValue(raw)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
@@ -126,14 +128,19 @@ func ansibleCfgCandidates(jobCfg, repoDir, home string) []string {
 // envLookup returns the value exec would hand a process for name from env: the last
 // assignment wins. It returns "" when env does not assign name.
 func envLookup(env []string, name string) string {
-	value := ""
+	value, _ := lookupEnv(env, name)
+	return value
+}
+
+// lookupEnv is envLookup that also reports whether env assigns name, which an empty value does too.
+func lookupEnv(env []string, name string) (value string, set bool) {
 	prefix := name + "="
 	for _, kv := range env {
 		if v, ok := strings.CutPrefix(kv, prefix); ok {
-			value = v
+			value, set = v, true
 		}
 	}
-	return value
+	return value, set
 }
 
 // WithJobSearchPaths returns env, the environment ansible-playbook is about to run with,

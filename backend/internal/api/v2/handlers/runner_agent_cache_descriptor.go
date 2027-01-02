@@ -204,13 +204,22 @@ func descriptor(org, pool uuid.UUID, jobID string, entries []models.CacheEntry) 
 			continue
 		}
 		seen[key] = true
-		d.Entries = append(d.Entries, runnercontract.CacheEntryRef{
+		ref := runnercontract.CacheEntryRef{
 			CacheEntry: runnercontract.CacheEntry{
 				Kind: runnercontract.CacheKind(e.Kind), Name: e.Name, Version: e.Version, Platform: e.Platform,
-				SHA256: e.SHA256, SizeBytes: e.SizeBytes,
+				SHA256: e.SHA256, SizeBytes: e.SizeBytes, Server: e.SourceServer,
 			},
 			Path: "/api/v2/runner/jobs/" + jobID + "/blob/cache/" + e.Kind + "/" + e.SHA256,
-		})
+		}
+		switch {
+		case !ref.Kind.FromGalaxyServer():
+			d.Entries = append(d.Entries, ref)
+		case ref.Server != "":
+			d.GalaxyEntries = append(d.GalaxyEntries, ref)
+		}
+	}
+	if len(d.All()) == 0 {
+		return nil
 	}
 	return d
 }
@@ -285,7 +294,8 @@ func (h *RunnerAgentHandler) runCacheDescriptorFor(ctx context.Context, run *mod
 
 // ansibleCacheDescriptor resolves an Ansible job's entries from the Galaxy requirements of its
 // playbook's snapshot: a pinned collection or role at that version, an unpinned one at the newest
-// version the job's pool caches, and a git source at its pinned commit or, on a branch or tag,
+// version the job's pool caches, both for each Galaxy server the pool caches it from, because only the
+// executor knows which server the job installs from, and a git source at its pinned commit or, on a branch or tag,
 // at the repository's newest cached commits. Jobs without an assigned snapshot get no descriptor.
 func (h *RunnerAgentHandler) ansibleCacheDescriptor(ctx context.Context, job *models.AnsibleJob) *runnercontract.CacheDescriptor {
 	if job.PlaybookSnapshotUploadID == nil || job.PlaybookID == nil || h.playbookRepo == nil || h.storageClient == nil {
@@ -341,7 +351,7 @@ func (h *RunnerAgentHandler) ansibleCacheDescriptor(ctx context.Context, job *mo
 	}
 	var entries []models.CacheEntry
 	add := func(kind runnercontract.CacheKind, r cachedesc.Requirement) {
-		q := poolCache(h.db, org, pool).Where("kind = ?", kind)
+		q := poolCache(h.db, org, pool).Where("kind = ? AND source_server <> ''", kind)
 		switch {
 		case !r.Galaxy():
 			if r.Type != "git" || kind != runnercontract.CacheKindCollection {
@@ -370,14 +380,20 @@ func (h *RunnerAgentHandler) ansibleCacheDescriptor(ctx context.Context, job *mo
 			if err := q.Where("name = ?", r.Name).Order("created_at DESC").Find(&found).Error; err != nil {
 				return
 			}
-			if e, ok := newestVersion(found, r.Version); ok {
-				entries = append(entries, e)
+			servers := map[string][]models.CacheEntry{}
+			for _, e := range found {
+				servers[e.SourceServer] = append(servers[e.SourceServer], e)
+			}
+			for _, server := range slices.Sorted(maps.Keys(servers)) {
+				if e, ok := newestVersion(servers[server], r.Version); ok {
+					entries = append(entries, e)
+				}
 			}
 			return
 		}
-		var e models.CacheEntry
-		if err := q.Order("created_at DESC").First(&e).Error; err == nil {
-			entries = append(entries, e)
+		var newest []models.CacheEntry
+		if err := q.Select("DISTINCT ON (source_server) *").Order("source_server, created_at DESC").Find(&newest).Error; err == nil {
+			entries = append(entries, newest...)
 		}
 	}
 	for _, r := range reqs.Collections {

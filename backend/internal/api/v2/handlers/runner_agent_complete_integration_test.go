@@ -257,7 +257,7 @@ func TestRunnerCompletion_SQLFailureRollsBack(t *testing.T) {
 			body := runnercontract.JobCompleteRequest{RunnerID: f.runnerA1.ID.String(), Status: "failed", ErrorMessage: "engine outcome", Attempt: 1, Phase: cfg.phase}
 			if scenario.manifest {
 				body.Status = "completed"
-				body.CacheManifest = &runnercontract.CacheManifest{Entries: []runnercontract.CacheEntry{{Kind: runnercontract.CacheKindCollection, Name: "example.tools", Version: "1.2.3"}}}
+				body.CacheManifest = &runnercontract.CacheManifest{Entries: []runnercontract.CacheEntry{{Kind: runnercontract.CacheKindCollection, Name: "example.tools", Version: "1.2.3", Server: testGalaxyServer}}}
 			}
 			rec := f.do(t, token.Token, http.MethodPost, "/jobs/"+id+"/complete", body)
 			if err := callback.Remove(name); err != nil {
@@ -381,7 +381,7 @@ func TestRunnerCompletion_AuthenticatedPlanReplayPreservesNextState(t *testing.T
 			}
 			body := runnercontract.JobCompleteRequest{
 				RunnerID: f.runnerA1.ID.String(), Status: "completed", Attempt: 1, Phase: "plan", HasChanges: true, ResourceAdditions: 1,
-				CacheManifest: &runnercontract.CacheManifest{Entries: []runnercontract.CacheEntry{{Kind: runnercontract.CacheKindCollection, Name: "example.plan", Version: "1.2.3"}}},
+				CacheManifest: &runnercontract.CacheManifest{Entries: []runnercontract.CacheEntry{{Kind: runnercontract.CacheKindCollection, Name: "example.plan", Version: "1.2.3", Server: testGalaxyServer}}},
 			}
 			delayed := make(chan *httptest.ResponseRecorder, 1)
 			joined := false

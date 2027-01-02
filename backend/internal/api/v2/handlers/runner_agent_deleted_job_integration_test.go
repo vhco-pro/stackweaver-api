@@ -123,7 +123,7 @@ func TestRunnerCompletion_ADeletedJobSettlesItsExecution(t *testing.T) {
 			job, token := f.startedAnsibleJob(t)
 			f.deleteJob(t, job)
 			report := runnercontract.JobCompleteRequest{Status: reported, CacheManifest: &runnercontract.CacheManifest{
-				Entries: []runnercontract.CacheEntry{{Kind: runnercontract.CacheKindCollection, Name: "example.tools", Version: "1.2.3"}},
+				Entries: []runnercontract.CacheEntry{{Kind: runnercontract.CacheKindCollection, Name: "example.tools", Version: "1.2.3", Server: testGalaxyServer}},
 			}}
 			if rec := f.report(t, job, token, report); rec.Code != http.StatusNotFound || errorCode(t, rec.Body.Bytes()) != runnercontract.ErrorCodeJobDeleted {
 				t.Errorf("complete = %d %s, want 404 %s", rec.Code, rec.Body.String(), runnercontract.ErrorCodeJobDeleted)

@@ -68,7 +68,7 @@ func descriptorShas(d *runnercontract.CacheDescriptor) []string {
 		return nil
 	}
 	var out []string
-	for _, e := range d.Entries {
+	for _, e := range d.All() {
 		out = append(out, e.SHA256)
 	}
 	slices.Sort(out)
@@ -109,7 +109,7 @@ func TestCacheDescriptor_RunResolvesItsVersionAndLockFile(t *testing.T) {
 	if tok.Cache == nil || tok.Cache.OrganizationID != f.orgA.String() || tok.Cache.AgentPoolID != f.runnerA1.AgentPoolID.String() || !slices.Equal(descriptorShas(tok.Cache), want) {
 		t.Fatalf("the job token's cache descriptor = %+v, want %v", tok.Cache, want)
 	}
-	for _, e := range tok.Cache.Entries {
+	for _, e := range tok.Cache.All() {
 		if e.Path != "/api/v2/runner/jobs/"+run.ID+"/blob/cache/"+string(e.Kind)+"/"+e.SHA256 {
 			t.Errorf("entry path = %s", e.Path)
 		}
@@ -388,7 +388,7 @@ func TestCacheDescriptor_NoEntriesNoDescriptor(t *testing.T) {
 	r, svc := f.cacheRouter(t, store)
 	run := f.seedRunWithConfig(t, store, gzTar(t, map[string]string{"main.tf": ""}))
 	_, tok := f.mintJobToken(t, r, svc, "a1", run.ID, "job")
-	if tok.Cache != nil && len(tok.Cache.Entries) > 0 {
+	if tok.Cache != nil && len(tok.Cache.All()) > 0 {
 		t.Errorf("a run whose organization caches nothing it needs got %+v", tok.Cache)
 	}
 }
