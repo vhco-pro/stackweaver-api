@@ -49,6 +49,9 @@ func migrateCommand(skipUnversioned bool) error {
 		return err
 	}
 	logger.Init(os.Getenv("LOG_LEVEL"))
+	if err := checkServerSettings(); err != nil {
+		return err
+	}
 	if err := checkDeploymentGalaxyServers(); err != nil {
 		return err
 	}
