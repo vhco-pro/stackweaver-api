@@ -13,6 +13,7 @@ import (
 	"github.com/michielvha/stackweaver/backend/internal/api/health"
 	"github.com/michielvha/stackweaver/backend/internal/api/metrics"
 	"github.com/michielvha/stackweaver/backend/internal/api/routes"
+	"github.com/michielvha/stackweaver/backend/internal/api/tracing"
 	"github.com/michielvha/stackweaver/backend/internal/api/v2/handlers"
 	v2routes "github.com/michielvha/stackweaver/backend/internal/api/v2/routes"
 	"github.com/michielvha/stackweaver/backend/internal/services/apikey"
@@ -81,6 +82,8 @@ type routeServices struct {
 	options          []v2routes.Option
 	// metrics counts the server's requests and the claims that reports end; nil while metrics are off.
 	metrics *metrics.Metrics
+	// tracing gives the requests their traces; nil without a collector.
+	tracing *tracing.Tracing
 }
 
 // waitForRedis is the startup wait; tests replace it.
@@ -104,7 +107,14 @@ func buildRouter(ctx context.Context, database *gorm.DB, probe health.Pinger, rs
 	} else {
 		logger.Infof("Redis startup wait: connected after %d failed attempt(s)", failed)
 	}
-	store, err := openStartupStorage(ctx, database, objectstore.ConfigFromEnv(), time.Minute)
+	if client != nil {
+		svc.tracing.Redis(client.Client())
+	}
+	storageConfig := objectstore.ConfigFromEnv()
+	if svc.metrics != nil {
+		storageConfig.Observe = svc.metrics.StorageRequest
+	}
+	store, err := openStartupStorage(ctx, database, storageConfig, time.Minute)
 	if err != nil {
 		if client != nil {
 			_ = client.Close()

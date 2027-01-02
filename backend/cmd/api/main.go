@@ -20,6 +20,7 @@ import (
 	"github.com/michielvha/stackweaver/backend/internal/api/health"
 	"github.com/michielvha/stackweaver/backend/internal/api/middleware"
 	"github.com/michielvha/stackweaver/backend/internal/api/routes"
+	"github.com/michielvha/stackweaver/backend/internal/api/tracing"
 	"github.com/michielvha/stackweaver/backend/internal/api/v2/handlers"
 	v2routes "github.com/michielvha/stackweaver/backend/internal/api/v2/routes"
 	"github.com/michielvha/stackweaver/backend/internal/services/apikey"
@@ -174,6 +175,14 @@ func main() {
 		logger.Fatalf("Reading the Redis configuration: %v", err)
 	}
 
+	apiTracing, err := tracing.FromEnv(ctx, os.Getenv)
+	if err != nil {
+		logger.Fatalf("Setting up tracing: %v", err)
+	}
+	if apiTracing != nil {
+		logger.Info("Exporting traces over OTLP")
+	}
+
 	// A bad identity check interval stops the API before anything is contacted (#1128, D3).
 	identityInterval, err := identityCheckIntervalFromEnv(os.Getenv)
 	if err != nil {
@@ -208,6 +217,10 @@ func main() {
 	db, err := repository.OpenDatabase(config.Database, connector)
 	if err != nil {
 		logger.Fatalf("Failed to connect to database: %v", err)
+	}
+	// Before anything else uses db: the statements of requests get their spans from its callbacks.
+	if err := apiTracing.Database(db); err != nil {
+		logger.Fatalf("Setting up tracing: %v", err)
 	}
 	// Refuse an older PostgreSQL server before anything touches the schema.
 	if err := checkPostgresVersion(func() (string, error) {
@@ -668,6 +681,7 @@ func main() {
 		signingKeys:      signingKeys,
 		options:          routeOptions,
 		metrics:          apiMetrics,
+		tracing:          apiTracing,
 	})
 	if err != nil {
 		if ctx.Err() != nil {
@@ -757,6 +771,10 @@ func main() {
 		case <-shutdownCtx.Done():
 			logger.Warn("Sealing the plan output of earlier runs did not stop in time")
 		}
+		// Last, so that a collector that is down takes none of the budget from the others. It does not fail the shutdown.
+		if err := apiTracing.Shutdown(shutdownCtx); err != nil {
+			logger.Warnf("Stopping tracing: %v", err)
+		}
 		return err
 	})
 	if drainErr != nil {
@@ -835,7 +853,7 @@ func newAPIServer(ctx context.Context, config Config, db *gorm.DB, probe health.
 	settings.SetServerWriteTimeout(config.Server.WriteTimeout)
 	return &http.Server{
 		Addr:         serverListenAddr(config),
-		Handler:      routes.Measured(router, s.metrics),
+		Handler:      routes.Measured(router, s.metrics, s.tracing),
 		ReadTimeout:  config.Server.ReadTimeout,
 		WriteTimeout: config.Server.WriteTimeout,
 	}, ansibleServices, client, nil
