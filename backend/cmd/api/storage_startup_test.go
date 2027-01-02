@@ -4,9 +4,12 @@ package main
 
 import (
 	"context"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -43,6 +46,44 @@ func TestStartupAzureConfigurationDiagnostic(t *testing.T) {
 			require.NotContains(t, err.Error(), "\n")
 		})
 	}
+}
+
+func TestStartupS3ConfigurationDiagnostic(t *testing.T) {
+	t.Setenv("STORAGE_BACKEND", "s3")
+	t.Setenv("STORAGE_BUCKET", "testbucket")
+	t.Setenv("STORAGE_ACCESS_KEY", "testkey")
+	t.Setenv("STORAGE_SECRET_KEY", "private-value")
+	t.Setenv("STORAGE_USE_SSL", "true")
+	t.Setenv("STORAGE_FORCE_PATH_STYLE", "true")
+	t.Setenv("AWS_MAX_ATTEMPTS", "1")
+
+	t.Run("HTTPS endpoint reports its address", func(t *testing.T) {
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+		}))
+		t.Cleanup(server.Close)
+		caBundle := filepath.Join(t.TempDir(), "ca.pem")
+		cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+		require.NoError(t, os.WriteFile(caBundle, cert, 0o600))
+		t.Setenv("AWS_CA_BUNDLE", caBundle)
+		t.Setenv("STORAGE_ENDPOINT", server.URL)
+
+		var azureClient storage.Client
+		_, err := checkStartupStorage(t.Context(), objectstore.ConfigFromEnv(), nil, nil, &azureClient)
+		require.ErrorContains(t, err, "storage access denied")
+		require.ErrorContains(t, err, fmt.Sprintf("address=%q", server.Listener.Addr()))
+		require.NotContains(t, err.Error(), "private-value")
+	})
+
+	t.Run("HTTP endpoint conflicts with required TLS", func(t *testing.T) {
+		t.Setenv("STORAGE_ENDPOINT", "http://minio.test:9000")
+
+		var azureClient storage.Client
+		_, err := checkStartupStorage(t.Context(), objectstore.ConfigFromEnv(), nil, nil, &azureClient)
+		require.ErrorContains(t, err, "STORAGE_USE_SSL requires HTTPS")
+		require.ErrorContains(t, err, `address="minio.test:9000"`)
+		require.NotContains(t, err.Error(), "private-value")
+	})
 }
 
 // slowBucket is an S3 bucket behind a slow link that holds one object, or none.

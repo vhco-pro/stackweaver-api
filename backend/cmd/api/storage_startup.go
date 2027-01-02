@@ -175,6 +175,9 @@ var errObjectFound = errors.New("object found")
 
 // storageCause translates SDK errors without printing their request URLs, headers or bodies.
 func storageCause(cfg objectstore.Config, err error) error {
+	if errors.Is(err, storage.ErrS3HTTPSRequired) {
+		return storageDiagnostic(cfg, "storage unreachable", "", 0, storage.ErrS3HTTPSRequired.Error())
+	}
 	var configErr *objectstore.SignInConfigError
 	if errors.As(err, &configErr) {
 		return storageDiagnostic(cfg, "storage sign-in refused", "", 0, configErr.Error())
@@ -248,7 +251,9 @@ func storageDiagnostic(cfg objectstore.Config, cause, code string, status int, h
 		if address == "" {
 			address = "s3." + cfg.S3.Region + ".amazonaws.com"
 		}
-		address = "http://" + address
+		if !strings.Contains(address, "://") {
+			address = "http://" + address
+		}
 	case "azure":
 		backend, address, container = "azure", cfg.AzureEndpoint, cfg.AzureContainer
 	default:

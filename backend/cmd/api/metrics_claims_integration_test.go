@@ -15,18 +15,21 @@ import (
 	"github.com/google/uuid"
 	"github.com/michielvha/stackweaver/backend/internal/api/metrics"
 	"github.com/michielvha/stackweaver/backend/internal/api/metrics/metricstest"
+	"github.com/michielvha/stackweaver/backend/internal/api/tracing"
 	"github.com/michielvha/stackweaver/backend/internal/services/apikey"
 	"github.com/michielvha/stackweaver/backend/internal/services/auth"
 	"github.com/michielvha/stackweaver/core/dbtest"
 	"github.com/michielvha/stackweaver/core/dbtest/testschema"
 	"github.com/michielvha/stackweaver/core/models"
 	"github.com/michielvha/stackweaver/core/repository"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
 )
 
 // TestClaimsReachTheMetricsOfTheProcess: the server main builds counts a launcher's report in the
-// metrics it serves. The report is the shortest one that ends a claim: a launcher stopped a job that
+// metrics it serves, and traces the request with its statements. The report is the shortest one that ends a claim: a launcher stopped a job that
 // was deleted meanwhile, and only the job's execution is left.
 func TestClaimsReachTheMetricsOfTheProcess(t *testing.T) {
 	dsn := os.Getenv("TEST_DATABASE_URL")
@@ -77,8 +80,13 @@ func TestClaimsReachTheMetricsOfTheProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := metrics.New()
+	spans := tracetest.NewSpanRecorder()
+	traces := tracing.New(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans)))
+	if err := traces.Database(db); err != nil {
+		t.Fatal(err)
+	}
 	bypassStorageStartup(t)
-	srv, _, redisClient, err := newAPIServer(t.Context(), defaultConfig(), db, nil, rs, routeServices{auth: authService, apiKey: keys, metrics: m})
+	srv, _, redisClient, err := newAPIServer(t.Context(), defaultConfig(), db, nil, rs, routeServices{auth: authService, apiKey: keys, metrics: m, tracing: traces})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,5 +103,27 @@ func TestClaimsReachTheMetricsOfTheProcess(t *testing.T) {
 	served := metricstest.Scrape(t, m.Handler())
 	if v, _ := served.Value("stackweaver_work_claims_total", "kind", "ansible_job", "outcome", "failed"); v != 1 {
 		t.Errorf("%v claims counted after the report, want 1 (HTTP %d: %s)", v, w.Code, w.Body)
+	}
+	ended := spans.Ended()
+	if len(ended) == 0 {
+		t.Fatal("the request left no trace")
+	}
+	request := ended[len(ended)-1] // a request ends after its calls
+	if want := "POST /api/v2/runner/jobs/:id/complete"; request.Name() != want {
+		t.Errorf("the request's span is %q, want %q", request.Name(), want)
+	}
+	statements := 0
+	for _, span := range ended[:len(ended)-1] {
+		if span.Parent().SpanID() != request.SpanContext().SpanID() {
+			t.Errorf("%q is not under the request", span.Name())
+		}
+		for _, a := range span.Attributes() {
+			if a.Key == "db.system.name" && a.Value.AsString() == "postgresql" {
+				statements++
+			}
+		}
+	}
+	if statements == 0 {
+		t.Error("the trace has no database statement")
 	}
 }
