@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/michielvha/stackweaver/backend/internal/services/memlimit"
 	"golang.org/x/sys/unix"
 )
 
@@ -28,13 +29,13 @@ func TestPublicationReadinessRequiresEnforcedResources(t *testing.T) {
 		}
 	}
 	const process = "0::/parent/api\n"
-	if limit := publicationMemoryLimit(root, process); limit != 2<<30 {
+	if limit := memlimit.CgroupV2(root, process); limit != 2<<30 {
 		t.Fatalf("cgroup budget ignored the effective parent limit: %d", limit)
 	}
 	if err := root.WriteFile("parent/api/memory.max", []byte("1073741824"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if limit := publicationMemoryLimit(root, process); limit != 1<<30 {
+	if limit := memlimit.CgroupV2(root, process); limit != 1<<30 {
 		t.Fatalf("a reduced API limit did not reduce readiness: %d", limit)
 	}
 	for _, path := range []string{"parent/memory.max", "parent/api/memory.max"} {
@@ -42,7 +43,7 @@ func TestPublicationReadinessRequiresEnforcedResources(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if publicationMemoryLimit(root, process) != 0 || publicationMemoryLimit(root, "0::/parent/../another") != 0 {
+	if memlimit.CgroupV2(root, process) != 0 || memlimit.CgroupV2(root, "0::/parent/../another") != 0 {
 		t.Fatal("an unconstrained or invalid cgroup qualified for publication")
 	}
 	volume := unix.Statfs_t{Bsize: 4096, Bavail: 3}
