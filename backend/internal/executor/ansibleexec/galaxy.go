@@ -169,7 +169,7 @@ func passedGalaxyServers(env, covered []string) (vars, withheld []string) {
 	if envLookup(env, "ANSIBLE_GALAXY_TOKEN_PATH") != "" {
 		server := envLookup(env, "ANSIBLE_GALAXY_SERVER")
 		if server == "" {
-			server = "https://galaxy.ansible.com"
+			server = defaultGalaxyServer
 		}
 		vars = append(vars, "ANSIBLE_GALAXY_SERVER="+server)
 	}
@@ -319,8 +319,8 @@ type requirementsFile struct {
 	name, path string
 	// roleList is whether it is the older bare list of roles.
 	roleList bool
-	// roles is whether it names any roles.
-	roles bool
+	// collections and roles are whether it names any.
+	collections, roles bool
 	// filter is whether it names collections the job takes from its image.
 	filter bool
 }
@@ -355,9 +355,10 @@ func (in GalaxyInstall) requirements() (files []requirementsFile, all cachedesc.
 			logger.Infof("The Galaxy requirements file %s declares nothing", name)
 			continue
 		}
-		files = append(files, requirementsFile{name: name, path: path(name), roleList: reqs.RoleList, roles: len(reqs.Roles) > 0, filter: len(left) > 0})
+		files = append(files, requirementsFile{name: name, path: path(name), roleList: reqs.RoleList, collections: len(reqs.Collections) > 0, roles: len(reqs.Roles) > 0, filter: len(left) > 0})
 		all.Collections = append(all.Collections, reqs.Collections...)
 		all.Roles = append(all.Roles, reqs.Roles...)
+		all.Aliased = all.Aliased || reqs.Aliased
 	}
 	return files, all, onlyImage
 }
@@ -497,7 +498,7 @@ func InstallGalaxyRequirements(ctx context.Context, sink EventSink, in GalaxyIns
 	})
 
 	if in.Cache != nil {
-		in.Cache.Manifest = append(in.Cache.Manifest, installedBeyond(stageCollections, stageRoles, reqs, commits, seeded)...)
+		in.Cache.Manifest = append(in.Cache.Manifest, installedBeyond(stageCollections, stageRoles, reqs, commits, seeded, in.installServers())...)
 	}
 	logger.Infof("Galaxy requirements installed successfully")
 	return stageCollections, stageRoles, nil

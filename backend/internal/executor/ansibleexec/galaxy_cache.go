@@ -93,7 +93,9 @@ func (in GalaxyInstall) writeRequirements(data []byte) (string, error) {
 // name at more than one version: which of them the job ends up with is ansible-galaxy's to decide,
 // and may not depend on what the cache holds. Roles are left to their sources altogether when several
 // files name some: ansible-galaxy keeps the first role installed under a name, which can also be a
-// fork or another role's dependency.
+// fork or another role's dependency. Collections of several files are left to their servers when one
+// of them comes from another server than the job's first, because an earlier file may install it as a
+// dependency. Both are left to their servers when a file uses YAML aliases.
 func (in GalaxyInstall) seedFromCache(ctx context.Context, files []requirementsFile, reqs cachedesc.Requirements, commits map[string]string, stageCollections, stageRoles string) seeded {
 	out := seeded{collections: map[string]bool{}, roles: map[string]bool{}, git: map[string]bool{}, rewritten: map[string]string{}}
 	if in.Cache == nil || in.Cache.Reader == nil || len(in.Cache.Entries) == 0 {
@@ -129,13 +131,40 @@ func (in GalaxyInstall) seedFromCache(ctx context.Context, files []requirementsF
 	}
 	archives := map[string]string{}
 	collections, roles := severalVersions(reqs.Collections), severalVersions(reqs.Roles)
-	withRoles := 0
+	servers := in.installServers()
+	collectionServers := map[string]string{}
+	for _, r := range reqs.Collections {
+		if r.Galaxy() {
+			collectionServers[r.Name] = servers.of(r)
+		}
+	}
+	withCollections, withRoles := 0, 0
 	for _, f := range files {
+		if f.collections {
+			withCollections++
+		}
 		if f.roles {
 			withRoles++
 		}
 	}
+	if withCollections > 1 {
+		for _, server := range collectionServers {
+			if server != servers.first {
+				clear(collectionServers)
+				break
+			}
+		}
+	}
 	for _, e := range in.Cache.Entries {
+		// Another server's collection or role of this name can be something else.
+		want := servers.first
+		if e.Kind == runnercontract.CacheKindCollection {
+			want = collectionServers[e.Name]
+		}
+		if e.Kind.FromGalaxyServer() && (want == "" || e.Server != want || reqs.Aliased) {
+			logger.Debugf("The cached %s %s is not certain to be what the job installs", e.Kind, e.Name)
+			continue
+		}
 		switch e.Kind {
 		case runnercontract.CacheKindCollection:
 			if !galaxyFQCN.MatchString(e.Name) || !validSegment(e.Version) || collections[e.Name] {
@@ -149,7 +178,7 @@ func (in GalaxyInstall) seedFromCache(ctx context.Context, files []requirementsF
 			if !galaxyFQCN.MatchString(e.Name) || roles[e.Name] || withRoles > 1 {
 				continue
 			}
-			if p := fetch(e, "role-"+e.Name+".tar.gz"); p != "" {
+			if p := fetch(e, "role-"+e.Name+".tar.gz"); p != "" && !roleNeedsOthers(p) {
 				roleLines = append(roleLines, fmt.Sprintf("- src: %q\n  name: %q\n", "file://"+p, e.Name))
 				out.roles[e.Name] = true
 			}
@@ -290,15 +319,55 @@ func collectionDependencies(path string) ([]string, error) {
 	}
 }
 
-// severalVersions are the names that reqs asks for at more than one version.
+// roleNeedsOthers reports whether the role in the archive at path names roles it depends on, or may do
+// so. Installing it ahead of the requirements would install those first too, in front of a role of
+// the same name that the requirements ask for.
+func roleNeedsOthers(path string) bool {
+	f, err := os.Open(path) //nolint:gosec // G304: the job's own cache scratch
+	if err != nil {
+		return true
+	}
+	defer func() { _ = f.Close() }()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return false // what the install cannot read either, it reports
+	}
+	defer func() { _ = gz.Close() }()
+	tr := tar.NewReader(gz)
+	for {
+		h, err := tr.Next()
+		if err != nil {
+			return !errors.Is(err, io.EOF)
+		}
+		name := filepath.ToSlash(filepath.Clean("/" + h.Name))
+		switch {
+		case strings.HasSuffix(name, "/meta/requirements.yml"), strings.HasSuffix(name, "/meta/requirements.yaml"):
+			return true
+		case strings.HasSuffix(name, "/meta/main.yml"), strings.HasSuffix(name, "/meta/main.yaml"):
+			var meta struct {
+				Dependencies []any `yaml:"dependencies"`
+			}
+			const maxMetaBytes = 1 << 20
+			data, err := io.ReadAll(io.LimitReader(tr, maxMetaBytes+1))
+			if err != nil || len(data) > maxMetaBytes || h.Typeflag != tar.TypeReg || yaml.Unmarshal(data, &meta) != nil || len(meta.Dependencies) > 0 {
+				return true
+			}
+		}
+	}
+}
+
+// severalVersions are the names that reqs asks for at more than one version or from more than one
+// source.
 func severalVersions(reqs []cachedesc.Requirement) map[string]bool {
-	versions := map[string]string{}
+	type choice struct{ version, source string }
+	choices := map[string]choice{}
 	several := map[string]bool{}
 	for _, r := range reqs {
-		if v, seen := versions[r.Name]; seen && v != r.Version {
+		c := choice{r.Version, r.Source}
+		if earlier, seen := choices[r.Name]; seen && earlier != c {
 			several[r.Name] = true
 		}
-		versions[r.Name] = r.Version
+		choices[r.Name] = c
 	}
 	return several
 }
@@ -371,10 +440,10 @@ func (in GalaxyInstall) rewriteGitRequirements(path string, dirs map[string]stri
 }
 
 // installedBeyond reports what the requirements installed that the cache did not supply: the
-// collections a Galaxy server served and Galaxy roles by name and version, and git sources by
+// collections a Galaxy server served and Galaxy roles by name, version and server, and git sources by
 // repository at the commit they resolved to. The populator fetches each from its source again and
 // verifies it; nothing here is trusted.
-func installedBeyond(stageCollections, stageRoles string, reqs cachedesc.Requirements, commits map[string]string, from seeded) []runnercontract.CacheEntry {
+func installedBeyond(stageCollections, stageRoles string, reqs cachedesc.Requirements, commits map[string]string, from seeded, servers installServers) []runnercontract.CacheEntry {
 	var out []runnercontract.CacheEntry
 	nonGalaxy := map[string]bool{}
 	for _, r := range append(append([]cachedesc.Requirement{}, reqs.Collections...), reqs.Roles...) {
@@ -401,15 +470,16 @@ func installedBeyond(stageCollections, stageRoles string, reqs cachedesc.Require
 		}
 		// ansible-galaxy writes a collection's source metadata only when it came from a Galaxy
 		// server; one built from a git source or a directory has none, and is no Galaxy entry.
-		if _, err := os.Stat(filepath.Join(stageCollections, "ansible_collections", fqcn+"-"+doc.CollectionInfo.Version+".info")); err != nil {
+		server := collectionServer(filepath.Join(stageCollections, "ansible_collections", fqcn+"-"+doc.CollectionInfo.Version+".info", "GALAXY.yml"))
+		if server == "" {
 			continue
 		}
-		out = append(out, runnercontract.CacheEntry{Kind: runnercontract.CacheKindCollection, Name: fqcn, Version: doc.CollectionInfo.Version})
+		out = append(out, runnercontract.CacheEntry{Kind: runnercontract.CacheKindCollection, Name: fqcn, Version: doc.CollectionInfo.Version, Server: server})
 	}
 	infos, _ := filepath.Glob(filepath.Join(stageRoles, "*", "meta", ".galaxy_install_info"))
 	for _, info := range infos {
 		role := filepath.Base(filepath.Dir(filepath.Dir(info)))
-		if !galaxyFQCN.MatchString(role) || from.roles[role] || nonGalaxy[role] {
+		if !galaxyFQCN.MatchString(role) || from.roles[role] || nonGalaxy[role] || servers.first == "" {
 			continue
 		}
 		data, err := os.ReadFile(info) //nolint:gosec // G304: the job's staging directory
@@ -422,7 +492,7 @@ func installedBeyond(stageCollections, stageRoles string, reqs cachedesc.Require
 		if yaml.Unmarshal(data, &meta) != nil || meta.Version == "" || !validSegment(meta.Version) {
 			continue
 		}
-		out = append(out, runnercontract.CacheEntry{Kind: runnercontract.CacheKindRole, Name: role, Version: meta.Version})
+		out = append(out, runnercontract.CacheEntry{Kind: runnercontract.CacheKindRole, Name: role, Version: meta.Version, Server: servers.first})
 	}
 	reported := map[string]bool{}
 	for _, r := range reqs.Collections {

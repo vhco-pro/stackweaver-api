@@ -62,6 +62,17 @@ func poolCache(db *gorm.DB, org uuid.UUID, pool *uuid.UUID) *gorm.DB {
 	return db.Where("organization_id = ? AND agent_pool_id = ?", org, *pool)
 }
 
+// heldCacheEntry reads the entry of a pool that holds sum. A collection or role that names no Galaxy
+// server was stored before entries were kept apart by server, and is no entry.
+func heldCacheEntry(db *gorm.DB, org uuid.UUID, pool *uuid.UUID, kind, sum string) (*models.CacheEntry, error) {
+	q := poolCache(db, org, pool).Where("kind = ? AND sha256 = ?", kind, sum)
+	if runnercontract.CacheKind(kind).FromGalaxyServer() {
+		q = q.Where("source_server <> ''")
+	}
+	var entry models.CacheEntry
+	return &entry, q.First(&entry).Error
+}
+
 // getJobCacheBlob serves one entry of the job's pool's cache to its job, as the blob
 // GET /runner/jobs/:id/blob/cache/:kind/:sha256. An entry the pool does not hold is refused (403)
 // whether or not another pool or organization holds it, so a job learns nothing of another cache.
@@ -78,8 +89,7 @@ func (h *RunnerAgentHandler) getJobCacheBlob(c *gin.Context, rest string) {
 	if lockJob == nil {
 		return
 	}
-	var entry models.CacheEntry
-	err := poolCache(h.db, org, pool).Where("kind = ? AND sha256 = ?", kind, sum).First(&entry).Error
+	entry, err := heldCacheEntry(h.db, org, pool, kind, sum)
 	// Close the transaction before sending a refusal or opening the object. The commit admits
 	// the download, and a stream admitted before cancellation may finish.
 	held := holdResponse(c)
@@ -96,7 +106,7 @@ func (h *RunnerAgentHandler) getJobCacheBlob(c *gin.Context, rest string) {
 		jsonapi.WriteErrorNoDetail(c, http.StatusInternalServerError, "Internal Server Error")
 		return
 	}
-	h.serveCacheEntry(c, &entry)
+	h.serveCacheEntry(c, entry)
 }
 
 // jobCacheScope authorizes the caller for the job its route names and returns the job's
@@ -285,8 +295,7 @@ func (h *RunnerAgentHandler) GetCacheEntry(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var entry models.CacheEntry
-	err := poolCache(h.db, org, pool).Where("kind = ? AND sha256 = ?", kind, sum).First(&entry).Error
+	entry, err := heldCacheEntry(h.db, org, pool, kind, sum)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		jsonapi.WriteErrorNoDetail(c, http.StatusNotFound, "Cache entry not found")
 		return
@@ -295,7 +304,7 @@ func (h *RunnerAgentHandler) GetCacheEntry(c *gin.Context) {
 		jsonapi.WriteErrorNoDetail(c, http.StatusInternalServerError, "Internal Server Error")
 		return
 	}
-	h.serveCacheEntry(c, &entry)
+	h.serveCacheEntry(c, entry)
 }
 
 // cacheUpload is an entry a launcher's populator wants to store, as the request names it.
@@ -303,6 +312,8 @@ type cacheUpload struct {
 	promotion               uuid.UUID
 	kind, sum               string
 	name, version, platform string
+	// server is the Galaxy server of a collection or role.
+	server string
 }
 
 // uploadRefusal is why a cache upload is not authorized: the detail of its 403.
@@ -357,13 +368,17 @@ func authorizeCacheUpload(db *gorm.DB, runner *models.Runner, u cacheUpload, loc
 	name, _ := p.Entry["name"].(string)
 	version, _ := p.Entry["version"].(string)
 	platform, _ := p.Entry["platform"].(string)
+	server, _ := p.Entry["server"].(string)
 	sameVersion := u.version == version
 	if kind == string(runnercontract.CacheKindRole) {
 		commit, ok := strings.CutPrefix(u.version, version+"@")
 		sameVersion = ok && roleCommit.MatchString(commit)
 	}
-	if u.kind != kind || u.name != name || u.platform != platform || !sameVersion {
+	if u.kind != kind || u.name != name || u.platform != platform || u.server != server || !sameVersion {
 		return nil, uploadRefusal("the upload is not the entry the promotion names")
+	}
+	if runnercontract.CacheKind(kind).FromGalaxyServer() && server == "" {
+		return nil, uploadRefusal("the promotion names no Galaxy server")
 	}
 	return &p, nil
 }
@@ -384,7 +399,7 @@ func writeCacheUploadError(c *gin.Context, err error) {
 // it does not have; a job token never reaches this route. The promotion is checked before the body is
 // read, so a refused upload costs nothing, and again in the transaction that stores the entry.
 //
-// PUT /api/v2/runner/cache/:kind/:sha256?promotion=&organization=&name=&version=&platform=&source=&verification=
+// PUT /api/v2/runner/cache/:kind/:sha256?promotion=&organization=&name=&version=&platform=&server=&source=&verification=
 func (h *RunnerAgentHandler) PutCacheEntry(c *gin.Context) {
 	kind, sum := c.Param("kind"), c.Param("sha256")
 	if !cacheKey(c, kind, sum) {
@@ -406,7 +421,7 @@ func (h *RunnerAgentHandler) PutCacheEntry(c *gin.Context) {
 		return
 	}
 	db := h.db.WithContext(c.Request.Context())
-	upload := cacheUpload{promotion: promotion, kind: kind, sum: sum, name: c.Query("name"), version: c.Query("version"), platform: c.Query("platform")}
+	upload := cacheUpload{promotion: promotion, kind: kind, sum: sum, name: c.Query("name"), version: c.Query("version"), platform: c.Query("platform"), server: c.Query("server")}
 	p, err := authorizeCacheUpload(db, runner, upload, false)
 	if err != nil {
 		writeCacheUploadError(c, err)
@@ -455,7 +470,7 @@ func (h *RunnerAgentHandler) PutCacheEntry(c *gin.Context) {
 	entry := &models.CacheEntry{
 		OrganizationID: p.OrganizationID, AgentPoolID: p.AgentPoolID, Kind: kind, SHA256: sum, SizeBytes: size,
 		Verification: verification, Name: upload.name, Version: truncate(upload.version, 200), Platform: upload.platform,
-		SourceURL: urlredact.WithoutCredentials(c.Query("source")),
+		SourceURL: urlredact.WithoutCredentials(c.Query("source")), SourceServer: upload.server,
 	}
 	if err := h.storageClient.PutStream(c.Request.Context(), entry.ObjectKey(), spool, size); err != nil {
 		jsonapi.WriteErrorNoDetail(c, http.StatusInternalServerError, "Internal Server Error")
@@ -497,6 +512,15 @@ func (h *RunnerAgentHandler) storeCacheEntry(db *gorm.DB, runner *models.Runner,
 			return fmt.Errorf("storing the cache entry: %w", res.Error)
 		}
 		stored = res.RowsAffected > 0
+		if !stored && u.server != "" {
+			// The same archive can come from two servers. The entry names the one that served it last,
+			// of those that served it under the entry's own name and version.
+			same := tx.Model(&models.CacheEntry{}).Where("organization_id = ? AND agent_pool_id = ? AND kind = ? AND sha256 = ? AND name = ? AND version = ?",
+				entry.OrganizationID, entry.AgentPoolID, entry.Kind, entry.SHA256, entry.Name, entry.Version)
+			if err := same.Update("source_server", u.server).Error; err != nil {
+				return fmt.Errorf("recording the server of the cache entry: %w", err)
+			}
+		}
 		if err := tx.Model(p).Updates(map[string]any{"status": models.CachePromotionPromoted, "entry_sha256": u.sum, "updated_at": time.Now()}).Error; err != nil {
 			return fmt.Errorf("settling the cache promotion: %w", err)
 		}

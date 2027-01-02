@@ -264,7 +264,7 @@ func (c *cacheRefusal) promotion(t *testing.T, kind models.JobType) *models.Cach
 	pool := c.poolA
 	p := &models.CachePromotion{
 		OrganizationID: c.orgA, AgentPoolID: &pool, RunnerID: c.runnerA1.ID, JobKind: string(kind), JobID: jobID,
-		Entry: models.JSONB{"kind": "collection", "name": "community.general", "version": "9.4.0"}, Status: models.CachePromotionPending,
+		Entry: models.JSONB{"kind": "collection", "name": "community.general", "version": "9.4.0", "server": testGalaxyServer}, Status: models.CachePromotionPending,
 	}
 	if err := c.db.Create(p).Error; err != nil {
 		t.Fatal(err)
@@ -489,7 +489,7 @@ func TestCacheRefusalRecordsOnTheJobsPool(t *testing.T) {
 	// A drop after an upload settled the promotion answers its status and records nothing.
 	settled := c.promotion(t, models.JobTypeAnsibleJob)
 	body := []byte("community.general 9.4.0 tarball")
-	q := url.Values{"name": {"community.general"}, "version": {"9.4.0"}, "promotion": {settled.ID.String()}}
+	q := url.Values{"name": {"community.general"}, "version": {"9.4.0"}, "server": {testGalaxyServer}, "promotion": {settled.ID.String()}}
 	if rec := cacheDo(t, c.router, "a1", http.MethodPut, cachePath("collection", sha256Hex(body), q), body); rec.Code != http.StatusCreated {
 		t.Fatalf("upload: %d %s", rec.Code, rec.Body.String())
 	}
@@ -501,7 +501,7 @@ func TestCacheRefusalRecordsOnTheJobsPool(t *testing.T) {
 	// An upload under a dropped promotion is refused and stores nothing; the promotion stays dropped.
 	fresh := []byte("community.general 9.4.0, another tarball")
 	objects := c.objects(t)
-	if rec := cacheDo(t, c.router, "a1", http.MethodPut, cachePath("collection", sha256Hex(fresh), url.Values{"name": {"community.general"}, "version": {"9.4.0"}, "promotion": {p.ID.String()}}), fresh); rec.Code != http.StatusForbidden {
+	if rec := cacheDo(t, c.router, "a1", http.MethodPut, cachePath("collection", sha256Hex(fresh), url.Values{"name": {"community.general"}, "version": {"9.4.0"}, "server": {testGalaxyServer}, "promotion": {p.ID.String()}}), fresh); rec.Code != http.StatusForbidden {
 		t.Errorf("upload after the drop: %d %s, want 403", rec.Code, rec.Body.String())
 	}
 	var entries int64

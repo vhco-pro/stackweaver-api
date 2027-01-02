@@ -331,11 +331,17 @@ func cacheReader(t *testing.T, blobs map[string][]byte) (*executor.Cache, *int) 
 	return &executor.Cache{Client: executor.NewClient(srv.URL, "job-token", "runner")}, &served
 }
 
+// cachedEntry is an entry of the cache; a collection or role comes from the public Galaxy, where a job
+// without a server of its own installs from.
 func cachedEntry(kind runnercontract.CacheKind, name, version string, body []byte) runnercontract.CacheEntryRef {
 	sum := sha256.Sum256(body)
 	hexSum := hex.EncodeToString(sum[:])
+	server := ""
+	if kind.FromGalaxyServer() {
+		server = defaultGalaxyServer
+	}
 	return runnercontract.CacheEntryRef{
-		CacheEntry: runnercontract.CacheEntry{Kind: kind, Name: name, Version: version, SHA256: hexSum},
+		CacheEntry: runnercontract.CacheEntry{Kind: kind, Name: name, Version: version, SHA256: hexSum, Server: server},
 		Path:       "/api/v2/runner/jobs/job-1/blob/cache/" + string(kind) + "/" + hexSum,
 	}
 }
@@ -375,14 +381,19 @@ func TestInstallGalaxyRequirements_InstallsFromTheVerifiedCacheFirst(t *testing.
 // collectionTarball builds a collection as ansible-galaxy does, with the collections it needs.
 func collectionTarball(t *testing.T, dependencies string) []byte {
 	t.Helper()
+	return tarGz(t, "MANIFEST.json", `{"collection_info":{"dependencies":`+dependencies+`}}`)
+}
+
+// tarGz is an archive of one file.
+func tarGz(t *testing.T, name, content string) []byte {
+	t.Helper()
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
-	manifest := `{"collection_info":{"dependencies":` + dependencies + `}}`
-	if err := tw.WriteHeader(&tar.Header{Name: "MANIFEST.json", Mode: 0o644, Size: int64(len(manifest))}); err != nil {
+	if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(content))}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := io.WriteString(tw, manifest); err != nil {
+	if _, err := io.WriteString(tw, content); err != nil {
 		t.Fatal(err)
 	}
 	if err := errors.Join(tw.Close(), gz.Close()); err != nil {
@@ -451,7 +462,7 @@ func TestInstallGalaxyRequirements_ACachedCollectionComesWithItsDependencies(t *
 func TestInstallGalaxyRequirements_AnAlteredEntryIsLeftToItsSource(t *testing.T) {
 	stub := newGalaxyStub(t)
 	playbookDir := t.TempDir()
-	writeRequirements(t, playbookDir, "requirements.yml")
+	writeFile(t, playbookDir, "requirements.yml", "collections:\n  - name: ansible.posix\n    version: 2.2.2\n")
 	posix := cachedEntry(runnercontract.CacheKindCollection, "ansible.posix", "2.2.2", []byte("the verified tarball"))
 	reader, _ := cacheReader(t, map[string][]byte{posix.Path: []byte("a substituted tarball")})
 	sink := &recordingSink{}
@@ -485,12 +496,12 @@ func TestInstallGalaxyRequirements_ReportsWhatItInstalledBeyondTheCache(t *testi
 	}
 	got := map[string]bool{}
 	for _, e := range in.Cache.Manifest {
-		got[string(e.Kind)+" "+e.Name+" "+e.Version] = true
+		got[strings.TrimSpace(string(e.Kind)+" "+e.Name+" "+e.Version+" "+e.Server)] = true
 	}
 	want := map[string]bool{
-		"collection community.general 9.4.0":             true,
-		"role geerlingguy.docker 7.4.1":                  true,
-		"git https://github.com/example/c.git " + commit: true,
+		"collection community.general 9.4.0 https://galaxy.ansible.com": true,
+		"role geerlingguy.docker 7.4.1 https://galaxy.ansible.com":      true,
+		"git https://github.com/example/c.git " + commit:                true,
 	}
 	if len(got) != len(want) {
 		t.Errorf("manifest = %v, want %v", got, want)

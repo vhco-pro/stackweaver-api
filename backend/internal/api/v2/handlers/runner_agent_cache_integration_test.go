@@ -100,8 +100,12 @@ func (f *agentPrepFixture) seedCacheEntry(t *testing.T, store *snapshotStore, or
 func (f *agentPrepFixture) seedPoolCacheEntry(t *testing.T, store *snapshotStore, org uuid.UUID, pool *uuid.UUID, kind string, content []byte) *models.CacheEntry {
 	t.Helper()
 	sum := sha256Hex(content)
+	server := ""
+	if runnercontract.CacheKind(kind).FromGalaxyServer() {
+		server = testGalaxyServer
+	}
 	entry := &models.CacheEntry{
-		OrganizationID: org, AgentPoolID: pool, Kind: kind, SHA256: sum, Name: "tofu", Version: "1.10.0", Platform: "linux_amd64",
+		SourceServer: server, OrganizationID: org, AgentPoolID: pool, Kind: kind, SHA256: sum, Name: "tofu", Version: "1.10.0", Platform: "linux_amd64",
 		SizeBytes: int64(len(content)), Verification: models.CacheVerified, LastUsedAt: time.Now().Add(-time.Hour),
 	}
 	if err := f.db.Create(entry).Error; err != nil {
@@ -114,12 +118,15 @@ func (f *agentPrepFixture) seedPoolCacheEntry(t *testing.T, store *snapshotStore
 	return entry
 }
 
+// testGalaxyServer is the server the seeded collections and roles come from.
+const testGalaxyServer = "https://galaxy.example.test"
+
 // seedPromotion stores a pending promotion of runner for e's artifact in one pool's part of org's cache.
 func (f *agentPrepFixture) seedPromotion(t *testing.T, org uuid.UUID, pool *uuid.UUID, runner *models.Runner, e runnercontract.CacheEntry) *models.CachePromotion {
 	t.Helper()
 	p := &models.CachePromotion{
 		OrganizationID: org, AgentPoolID: pool, RunnerID: runner.ID, JobKind: string(models.JobTypeTofuRun), JobID: "run-" + uuid.NewString()[:8],
-		Entry: models.JSONB{"kind": string(e.Kind), "name": e.Name, "version": e.Version, "platform": e.Platform}, Status: models.CachePromotionPending,
+		Entry: models.JSONB{"kind": string(e.Kind), "name": e.Name, "version": e.Version, "platform": e.Platform, "server": e.Server}, Status: models.CachePromotionPending,
 	}
 	if err := f.db.Create(p).Error; err != nil {
 		t.Fatal(err)
@@ -130,7 +137,7 @@ func (f *agentPrepFixture) seedPromotion(t *testing.T, org uuid.UUID, pool *uuid
 
 // uploadQuery is the query a populator uploads e under promotion p with.
 func uploadQuery(p *models.CachePromotion, e runnercontract.CacheEntry) url.Values {
-	return url.Values{"organization": {p.OrganizationID.String()}, "promotion": {p.ID.String()}, "name": {e.Name}, "version": {e.Version}, "platform": {e.Platform}}
+	return url.Values{"organization": {p.OrganizationID.String()}, "promotion": {p.ID.String()}, "name": {e.Name}, "version": {e.Version}, "platform": {e.Platform}, "server": {e.Server}}
 }
 
 // cleanupCacheRows removes the cache rows a test's uploads created, by organization.
@@ -346,7 +353,7 @@ func TestCache_UploadNeedsItsPromotion(t *testing.T) {
 	r, _ := f.cacheRouter(t, store)
 	f.cleanupCacheRows(t, f.orgA)
 	null := runnercontract.CacheEntry{Kind: runnercontract.CacheKindProvider, Name: "registry.opentofu.org/hashicorp/null", Version: "3.2.4", Platform: "linux_amd64"}
-	role := runnercontract.CacheEntry{Kind: runnercontract.CacheKindRole, Name: "geerlingguy.pip", Version: "3.0.3"}
+	role := runnercontract.CacheEntry{Kind: runnercontract.CacheKindRole, Name: "geerlingguy.pip", Version: "3.0.3", Server: testGalaxyServer}
 	const commit = "0123456789abcdef0123456789abcdef01234567"
 	body := []byte("null 3.2.4")
 	sum := sha256Hex(body)
@@ -359,6 +366,9 @@ func TestCache_UploadNeedsItsPromotion(t *testing.T) {
 	moved := f.seedPromotion(t, f.orgA, f.runnerA3.AgentPoolID, f.runnerA1, null)
 	poolless := f.seedPromotion(t, f.orgA, nil, f.runnerA1, null)
 	rolePromotion := f.seedPromotion(t, f.orgA, &f.poolA, f.runnerA1, role)
+	serverless := role
+	serverless.Server = ""
+	serverlessPromotion := f.seedPromotion(t, f.orgA, &f.poolA, f.runnerA1, serverless)
 	with := func(q url.Values, key, value string) url.Values {
 		q.Set(key, value)
 		return q
@@ -387,6 +397,9 @@ func TestCache_UploadNeedsItsPromotion(t *testing.T) {
 		{"a role with a commit one digit too short", "role", with(uploadQuery(rolePromotion, role), "version", "3.0.3@"+commit[1:])},
 		{"a role with a commit between the two lengths", "role", with(uploadQuery(rolePromotion, role), "version", "3.0.3@"+commit+commit[:23])},
 		{"a role with an uppercase commit", "role", with(uploadQuery(rolePromotion, role), "version", "3.0.3@"+strings.ToUpper(commit))},
+		{"a role without its server", "role", with(with(uploadQuery(rolePromotion, role), "version", "3.0.3@"+commit), "server", "")},
+		{"a role of another server", "role", with(with(uploadQuery(rolePromotion, role), "version", "3.0.3@"+commit), "server", "https://other.example.test")},
+		{"a role whose promotion names no server", "role", with(uploadQuery(serverlessPromotion, serverless), "version", "3.0.3@"+commit)},
 		{"a role whose suffix is no commit", "role", with(uploadQuery(rolePromotion, role), "version", "3.0.3@main")},
 	} {
 		if got := cacheDo(t, r, "a1", http.MethodPut, cachePath(tc.kind, sum, tc.query), body); got.Code != http.StatusForbidden {
